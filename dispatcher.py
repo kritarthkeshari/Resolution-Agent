@@ -17,6 +17,7 @@ refusal back to the model as state.
 """
 
 import tools
+from cache import TTLCache, make_key
 
 # ---------------------------------------------------------------------------
 # Registry whitelist: tool name -> function object
@@ -29,6 +30,22 @@ REGISTRY = {
     "process_refund": tools.process_refund,
     "notify_customer": tools.notify_customer,
 }
+
+# ---------------------------------------------------------------------------
+# OPTIMIZATION — in-memory TTL caching (optimization 4)
+# ---------------------------------------------------------------------------
+# Only READ-ONLY tools are cached. process_refund moves money and
+# notify_customer sends an email, so they are side-effecting and MUST run every
+# time — they are deliberately absent from this set.
+READ_ONLY_TOOLS = {"lookup_order", "check_inventory"}
+
+# One process-local cache shared by all dispatches (swap for Redis in prod).
+_CACHE = TTLCache()
+
+
+def cache_stats():
+    """Expose the shared cache's hit/miss stats (for benchmarking/teaching)."""
+    return _CACHE.stats()
 
 
 def dispatch_tool(tool_name, tool_args):
@@ -74,9 +91,22 @@ def dispatch_tool(tool_name, tool_args):
             ),
         }
 
+    # --- Cache lookup for read-only tools (fresh within the TTL window). ---
+    cache_key = None
+    if tool_name in READ_ONLY_TOOLS:
+        cache_key = make_key(tool_name, tool_args)
+        cached = _CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
     # --- Execute, converting any unexpected failure into a controlled error. ---
     try:
-        return func(**tool_args)
+        result = func(**tool_args)
+        # Cache only successful read-only results; never cache errors, money
+        # movements, or email sends.
+        if cache_key is not None and isinstance(result, dict) and result.get("status") == "success":
+            _CACHE.set(cache_key, result)
+        return result
     except TypeError as exc:
         # Wrong / missing / extra arguments supplied by the model.
         return {

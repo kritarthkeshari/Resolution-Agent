@@ -30,12 +30,19 @@ Guardrails (Phase 5):
 """
 
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import anthropic
 
 from schemas import TOOL_SCHEMAS
 from dispatcher import dispatch_tool
 from guardrails import validate_tool_args, check_refund_allowed
+from middleware import prune_payload
+
+# Lock guarding the shared verified_order_ids set, since multiple tool calls in
+# one turn may run on separate threads (optimization 3).
+_VERIFIED_LOCK = threading.Lock()
 
 # Current Claude model id (Claude 5 family). Haiku is the fastest, cheapest
 # option; swap for "claude-sonnet-5-5" (stronger) or another id if you prefer.
@@ -46,26 +53,24 @@ MAX_TOKENS = 1024
 # this many model invocations, it halts and escalates to a human.
 MAX_ITERATIONS = 5
 
+# OPTIMIZATION — PROMPT COMPACTION:
+# The system prompt is re-sent on every model invocation, so it is trimmed to
+# the shortest form that still carries the full decision logic and the
+# money-safety rule. Same behavior, fewer input tokens per turn.
 SYSTEM_PROMPT = (
-    "You are an automated customer-order resolution specialist. A customer "
-    "has reported an issue with an item they ordered. Resolve it autonomously "
-    "using the tools provided — decide which tools to call and in what order "
-    "yourself; the user will not tell you which tool to use.\n\n"
-    "Workflow:\n"
-    "1. Look up the order to get its details and exchange eligibility.\n"
-    "2. If the order is exchange_eligible, check warehouse inventory for the "
-    "item to see whether a replacement unit is in stock.\n"
-    "3. Decide the resolution:\n"
-    "   - If the order is exchange_eligible AND the item is in stock "
-    "(available is true / stock_count > 0), confirm a replacement EXCHANGE. "
-    "Do NOT issue a refund in this case.\n"
-    "   - Otherwise (order not exchange_eligible, OR the item is out of "
-    "stock), issue a financial REFUND to the original payment method.\n"
-    "4. Always send a confirmation email to the customer summarizing the "
-    "resolution, then give the customer a clear, polite summary.\n\n"
-    "If an order id cannot be found, do not guess or retry endlessly — explain "
-    "that the order was not found and ask the customer to verify the id. Never "
-    "issue a refund for an order you have not successfully looked up."
+    "You are an automated customer-order resolution specialist. Resolve the "
+    "customer's reported order issue autonomously using the tools; decide "
+    "which to call and in what order yourself.\n\n"
+    "Steps:\n"
+    "1. lookup_order to get details + exchange_eligible.\n"
+    "2. If exchange_eligible, check_inventory for the item.\n"
+    "3. Resolve: if exchange_eligible AND available -> confirm an EXCHANGE "
+    "(no refund); otherwise -> process_refund to the original payment method.\n"
+    "4. Always notify_customer with a summary, then give the customer a short "
+    "polite summary.\n\n"
+    "If the order id is not found, do not guess or retry — explain it was not "
+    "found and ask the customer to verify it. Never refund an order you have "
+    "not successfully looked up."
 )
 
 
@@ -104,13 +109,15 @@ def _run_one_tool(tu, verified_order_ids):
     # --- Execute via the safe dispatcher (whitelist enforced there). ---
     result = dispatch_tool(tu.name, tu.input)
 
-    # Track verified orders so refunds can later be authorized.
+    # Track verified orders so refunds can later be authorized. Guarded by a
+    # lock because tool calls in one turn may execute on parallel threads.
     if (
         tu.name == "lookup_order"
         and isinstance(result, dict)
         and result.get("status") == "success"
     ):
-        verified_order_ids.add(result.get("order_id"))
+        with _VERIFIED_LOCK:
+            verified_order_ids.add(result.get("order_id"))
 
     return result
 
@@ -162,23 +169,49 @@ def run_agent(user_message, verbose=True):
             }
 
         # --- Execution and state feedback. ---
+        # OPTIMIZATION — parallel tool calling (optimization 3):
+        # When the model requests several tools in one response, run them
+        # concurrently instead of one-after-another. With N independent calls
+        # that each take t, wall time drops from ~N*t to ~t. The dispatcher and
+        # tools are already side-effect-safe, and the shared verified-order set
+        # is lock-guarded, so concurrent execution is safe here.
+        # (This workflow is mostly sequential — lookup -> inventory -> refund/
+        # notify each depend on the previous — so the model usually emits one
+        # tool per turn; the speed-up appears whenever it emits two or more.)
+        if len(tool_uses) == 1:
+            results = [_run_one_tool(tool_uses[0], verified_order_ids)]
+        else:
+            with ThreadPoolExecutor(max_workers=len(tool_uses)) as pool:
+                results = list(
+                    pool.map(
+                        lambda tu: _run_one_tool(tu, verified_order_ids),
+                        tool_uses,
+                    )
+                )
+
+        # Build the tool_result blocks in the original order the model asked.
         tool_results = []
-        for tu in tool_uses:
+        for tu, result in zip(tool_uses, results):
             if verbose:
                 print(f"  model -> tool_use: {tu.name}({json.dumps(tu.input)})")
 
-            result = _run_one_tool(tu, verified_order_ids)
+            # Full result goes into the human-readable trace (for tests/debug).
             trace.append({"name": tu.name, "input": tu.input, "result": result})
 
+            # OPTIMIZATION — payload pruning (optimization 2):
+            # Only the model-relevant fields are sent back into the message
+            # history, so the running context stays lean on every later turn.
+            pruned = prune_payload(tu.name, result)
+
             if verbose:
-                print(f"  tool_result: {json.dumps(result)}")
+                print(f"  tool_result: {json.dumps(pruned)}")
 
             tool_results.append(
                 {
                     "type": "tool_result",
                     "tool_use_id": tu.id,
-                    # Structured data as a JSON string, never prose.
-                    "content": json.dumps(result),
+                    # Structured (pruned) data as a JSON string, never prose.
+                    "content": json.dumps(pruned),
                     # Mark error payloads so the model clearly sees the failure.
                     "is_error": isinstance(result, dict)
                     and result.get("status") == "error",

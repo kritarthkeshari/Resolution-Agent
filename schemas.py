@@ -1,5 +1,5 @@
 """
-schemas.py — Phase 2
+schemas.py — Phase 2  (+ AI optimization 1: schema compaction)
 
 Decision-Making Resolution Agent
 Declarative tool contracts (schemas) exposed to the language model.
@@ -9,31 +9,29 @@ Author: Kritarth Keshari
 NOTE: The model cannot see the function code in tools.py — it only sees these
 declarative schemas. Each schema follows the Anthropic Messages API tool
 format: a dict with "name", "description", and "input_schema" (a JSON Schema
-object with "properties", typed fields, and a "required" list). Descriptions
-are written to be unambiguous so the model knows exactly when to call each
-tool — in particular, process_refund states plainly that it moves real money
-and is only for when a replacement cannot be provided.
+object with "properties", typed fields, and a "required" list).
+
+OPTIMIZATION — SCHEMA COMPACTION:
+The tools + system prompt are re-sent on EVERY model invocation, so every word
+here is paid for on every turn. These descriptions were trimmed to the shortest
+form that still keeps each tool unambiguous and preserves the decision rules
+(especially process_refund's money-safety wording). Shorter schema = fewer
+input tokens per turn = lower cost and latency, multiplied across all turns.
 """
 
 LOOKUP_ORDER_SCHEMA = {
     "name": "lookup_order",
     "description": (
-        "Look up a customer order by its order id. Use this FIRST to retrieve "
-        "the order details before taking any action. Returns the customer "
-        "name and email, the purchased item's id and name, the amount paid, "
-        "the order status, and whether the order is eligible for an exchange "
-        "(exchange_eligible). If the order id does not exist, returns an error "
-        "payload with status 'error' instead of order details."
+        "Look up an order by id. Call FIRST, before any action. Returns the "
+        "customer name/email, item_id/name, amount, status, and "
+        "exchange_eligible. Unknown id returns status 'error'."
     ),
     "input_schema": {
         "type": "object",
         "properties": {
             "order_id": {
                 "type": "string",
-                "description": (
-                    "The unique order identifier to look up, e.g. 'ORD-1001'. "
-                    "Must be supplied exactly as given by the customer."
-                ),
+                "description": "Order id, e.g. 'ORD-1001', exactly as given.",
             }
         },
         "required": ["order_id"],
@@ -43,22 +41,16 @@ LOOKUP_ORDER_SCHEMA = {
 CHECK_INVENTORY_SCHEMA = {
     "name": "check_inventory",
     "description": (
-        "Check real-time warehouse stock for a specific item id. Use this "
-        "after looking up an order, to decide whether a replacement unit is "
-        "available for an exchange. Returns the current stock_count and an "
-        "'available' boolean (true when stock_count is greater than 0). A "
-        "replacement exchange is only possible when 'available' is true."
+        "Check warehouse stock for an item_id (from lookup_order). Returns "
+        "stock_count and 'available' (true when stock_count > 0). An exchange "
+        "is only possible when available is true."
     ),
     "input_schema": {
         "type": "object",
         "properties": {
             "item_id": {
                 "type": "string",
-                "description": (
-                    "The item identifier whose warehouse stock should be "
-                    "checked, e.g. 'ITM-TSHIRT'. Use the item_id returned by "
-                    "lookup_order."
-                ),
+                "description": "item_id returned by lookup_order, e.g. 'ITM-TSHIRT'.",
             }
         },
         "required": ["item_id"],
@@ -68,31 +60,22 @@ CHECK_INVENTORY_SCHEMA = {
 PROCESS_REFUND_SCHEMA = {
     "name": "process_refund",
     "description": (
-        "Issue a FINANCIAL REFUND to the customer's original payment method. "
-        "This moves money and is irreversible, so only call it when a "
-        "replacement exchange is NOT possible — that is, when the order is not "
-        "exchange_eligible, or when the replacement item is out of stock "
-        "(available is false / stock_count is 0). Never call this for an order "
-        "you have not successfully looked up first. Returns a refund_reference "
-        "and the amount_refunded on success."
+        "Issue a FINANCIAL REFUND to the original payment method. Moves real "
+        "money and is irreversible: call ONLY when an exchange is impossible "
+        "(order not exchange_eligible, or item not available). Never refund an "
+        "order not successfully looked up first. Returns refund_reference and "
+        "amount_refunded."
     ),
     "input_schema": {
         "type": "object",
         "properties": {
             "order_id": {
                 "type": "string",
-                "description": (
-                    "The order identifier to refund. Must be an order id that "
-                    "was already confirmed to exist via lookup_order."
-                ),
+                "description": "Order id already confirmed to exist via lookup_order.",
             },
             "reason": {
                 "type": "string",
-                "description": (
-                    "A short human-readable reason for the refund, e.g. "
-                    "'replacement out of stock' or 'order not exchange "
-                    "eligible'."
-                ),
+                "description": "Short reason, e.g. 'out of stock' or 'not exchange eligible'.",
             },
         },
         "required": ["order_id", "reason"],
@@ -102,28 +85,20 @@ PROCESS_REFUND_SCHEMA = {
 NOTIFY_CUSTOMER_SCHEMA = {
     "name": "notify_customer",
     "description": (
-        "Send an official confirmation email to the customer summarizing the "
-        "resolution (the confirmed exchange or the processed refund). Always "
-        "call this as the FINAL step once the resolution is decided and "
-        "executed, before giving your closing summary. Returns the address "
-        "the message was delivered to."
+        "Send the customer a confirmation email summarizing the resolution "
+        "(exchange or refund). Call LAST, after the resolution is executed. "
+        "Returns the delivered address."
     ),
     "input_schema": {
         "type": "object",
         "properties": {
             "email": {
                 "type": "string",
-                "description": (
-                    "The customer's email address, taken from the email "
-                    "returned by lookup_order."
-                ),
+                "description": "Customer email from lookup_order.",
             },
             "message": {
                 "type": "string",
-                "description": (
-                    "The full body of the confirmation message to send to the "
-                    "customer, written in a clear and polite tone."
-                ),
+                "description": "Full confirmation body, clear and polite.",
             },
         },
         "required": ["email", "message"],

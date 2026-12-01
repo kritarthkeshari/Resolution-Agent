@@ -1,0 +1,8 @@
+1.Schema (description for any tool we should minimize it)
+and prompt compaction
+2.Payload proning (we are saving ourself from over fetching) using middleware
+3.Parallel tool calling
+4. In memory Caching (Radis)
+
+baseline
+benchmark.py
