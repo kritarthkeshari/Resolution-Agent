@@ -1,0 +1,35 @@
+# docker-compose.yml — a local PostgreSQL for the Resolution Agent.
+# Author: Kritarth Keshari
+#
+# Why Docker: it gives you a real Postgres server without installing anything
+# system-wide. One command brings it up, one tears it down, and the data lives
+# in a named volume so it survives restarts.
+#
+#   docker compose up -d      # start Postgres in the background
+#   docker compose down       # stop it (keeps the data volume)
+#   docker compose down -v     # stop it AND wipe the data volume
+#
+# The connection string these settings produce is:
+#   postgresql://postgres:postgres@127.0.0.1:5432/resolution
+# which is exactly db.py's default DATABASE_URL, so no env var is needed locally.
+
+services:
+  db:
+    image: postgres:16
+    container_name: resolution-db
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: resolution
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d resolution"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  pgdata:

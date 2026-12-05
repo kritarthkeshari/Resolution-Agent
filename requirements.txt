@@ -1,0 +1,6 @@
+# Python dependencies for the Decision-Making Resolution Agent.
+# Install with:  python -m pip install -r requirements.txt
+
+anthropic>=0.40        # the raw Messages API the agent loop is built on
+flask>=3.0             # serves the API + built React console (app.py)
+psycopg[binary]>=3.1   # PostgreSQL driver used by db.py / tools.py

@@ -1,73 +1,61 @@
 """
-tools.py — Phase 1
+tools.py — Phase 1 (now PostgreSQL-backed)
 
 Decision-Making Resolution Agent
-Deterministic mock tools + in-memory data stores.
+The agent's real-world actions, each a plain deterministic function that returns
+STRUCTURED data (a dict with a "status" field of "success" or "error").
 
 Author: Kritarth Keshari
 
-NOTE: Everything here is MOCK. No real database, payment gateway, or email
-service is touched. Each tool is a plain deterministic function that returns
-STRUCTURED data (a dict with a "status" field of "success" or "error"),
-never prose. These are the only functions the agent is ever allowed to call.
+WHAT CHANGED
+------------
+These four functions used to read and write two in-memory Python dicts
+(_ORDERS and _INVENTORY). Those are gone. Each function now runs a real SQL
+query against PostgreSQL through db.connect():
+
+    lookup_order     SELECT an order (joined to its item for the name)
+    check_inventory  SELECT an item's stock level
+    process_refund   INSERT a row into the refunds audit log
+    notify_customer  INSERT a row into the notifications audit log
+
+The RETURN SHAPES are deliberately identical to before, so the agent loop,
+guardrails, payload-pruning middleware, the TTL cache, and the React console
+all keep working without any change. That is the whole point: we swapped the
+data layer, not the contract.
+
+ONE GOTCHA — Decimal vs float:
+Postgres NUMERIC columns come back as Python Decimal, which json.dumps() cannot
+serialize. The agent serializes every tool result to JSON, so we cast money
+values to float() before returning them.
 """
 
-# ---------------------------------------------------------------------------
-# Mock data stores
-# ---------------------------------------------------------------------------
-# Rigged so that each order exercises a different branch of the agent's logic:
-#   ORD-1001  -> t-shirt,    eligible,     item in stock (7)  -> exchange path
-#   ORD-1002  -> headphones, eligible,     item out of stock  -> refund path
-#   ORD-1003  -> mug,        NOT eligible                     -> ineligible path
-#   ORD-9999  -> absent from the store                        -> error path
-
-_ORDERS = {
-    "ORD-1001": {
-        "order_id": "ORD-1001",
-        "customer_name": "Asha Mehta",
-        "customer_email": "asha.mehta@example.com",
-        "item_id": "ITM-TSHIRT",
-        "item_name": "Cotton T-Shirt",
-        "amount": 24.99,
-        "status": "delivered",
-        "exchange_eligible": True,
-    },
-    "ORD-1002": {
-        "order_id": "ORD-1002",
-        "customer_name": "Liam Carter",
-        "customer_email": "liam.carter@example.com",
-        "item_id": "ITM-HEADPHONES",
-        "item_name": "Wireless Headphones",
-        "amount": 89.50,
-        "status": "delivered",
-        "exchange_eligible": True,
-    },
-    "ORD-1003": {
-        "order_id": "ORD-1003",
-        "customer_name": "Priya Nair",
-        "customer_email": "priya.nair@example.com",
-        "item_id": "ITM-MUG",
-        "item_name": "Ceramic Mug",
-        "amount": 12.00,
-        "status": "delivered",
-        "exchange_eligible": False,
-    },
-}
-
-# Warehouse inventory keyed by item_id.
-_INVENTORY = {
-    "ITM-TSHIRT": 7,       # in stock  -> exchange possible
-    "ITM-HEADPHONES": 0,   # out of stock -> forces refund
-    "ITM-MUG": 15,         # in stock, but its order is not exchange-eligible
-}
+from db import connect
 
 
 # ---------------------------------------------------------------------------
-# Tool functions
+# Read tools
 # ---------------------------------------------------------------------------
 def lookup_order(order_id):
     """Look up a customer order by its id. Returns structured order details."""
-    order = _ORDERS.get(order_id)
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT o.order_id,
+                   o.customer_name,
+                   o.customer_email,
+                   o.item_id,
+                   i.item_name,
+                   o.amount,
+                   o.status AS order_status,
+                   o.exchange_eligible
+            FROM orders o
+            JOIN items i ON i.item_id = o.item_id
+            WHERE o.order_id = %s
+            """,
+            (order_id,),
+        )
+        order = cur.fetchone()
+
     if order is None:
         return {
             "status": "error",
@@ -81,51 +69,84 @@ def lookup_order(order_id):
         "customer_email": order["customer_email"],
         "item_id": order["item_id"],
         "item_name": order["item_name"],
-        "amount": order["amount"],
-        "order_status": order["status"],
+        "amount": float(order["amount"]),  # Decimal -> float for JSON
+        "order_status": order["order_status"],
         "exchange_eligible": order["exchange_eligible"],
     }
 
 
 def check_inventory(item_id):
     """Check warehouse stock for an item id. Returns count and availability."""
-    if item_id not in _INVENTORY:
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT item_id, stock_count FROM items WHERE item_id = %s",
+            (item_id,),
+        )
+        item = cur.fetchone()
+
+    if item is None:
         return {
             "status": "error",
             "error": "item_not_found",
             "message": f"No inventory record for item '{item_id}'.",
         }
-    stock = _INVENTORY[item_id]
+    stock = item["stock_count"]
     return {
         "status": "success",
-        "item_id": item_id,
+        "item_id": item["item_id"],
         "stock_count": stock,
-        "available": stock > 0,
+        "available": stock > 0,  # availability is derived, never stored
     }
 
 
+# ---------------------------------------------------------------------------
+# Write tools (side-effecting — never cached)
+# ---------------------------------------------------------------------------
 def process_refund(order_id, reason):
-    """Issue a (fake) financial refund to the order's original payment method."""
-    order = _ORDERS.get(order_id)
-    if order is None:
-        return {
-            "status": "error",
-            "error": "order_not_found",
-            "message": f"Cannot refund unknown order '{order_id}'.",
-        }
-    # Deterministic fake reference derived from the order id.
-    refund_reference = f"REF-{order_id.split('-')[-1]}"
+    """Issue a refund: records it in the refunds audit log and returns details."""
+    with connect() as conn, conn.cursor() as cur:
+        # The order must exist before we touch money (belt-and-braces: the
+        # agent's money-safety guardrail already blocks unverified orders).
+        cur.execute("SELECT amount FROM orders WHERE order_id = %s", (order_id,))
+        order = cur.fetchone()
+        if order is None:
+            return {
+                "status": "error",
+                "error": "order_not_found",
+                "message": f"Cannot refund unknown order '{order_id}'.",
+            }
+
+        amount = order["amount"]
+        # Deterministic reference derived from the order id (e.g. REF-1002).
+        refund_reference = f"REF-{order_id.split('-')[-1]}"
+
+        cur.execute(
+            """
+            INSERT INTO refunds (order_id, refund_reference, amount_refunded, reason)
+            VALUES (%s, %s, %s, %s)
+            """,
+            (order_id, refund_reference, amount, reason),
+        )
+        # `with connect()` commits automatically on a clean exit.
+
     return {
         "status": "success",
         "order_id": order_id,
         "refund_reference": refund_reference,
-        "amount_refunded": order["amount"],
+        "amount_refunded": float(amount),  # Decimal -> float for JSON
         "reason": reason,
     }
 
 
 def notify_customer(email, message):
-    """Send a (fake) confirmation email: prints it and returns the recipient."""
+    """Record a confirmation email in the notifications log; returns recipient."""
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO notifications (email, message) VALUES (%s, %s)",
+            (email, message),
+        )
+
+    # Keep the console echo so the CLI run still shows the email body.
     print("=" * 60)
     print(f"EMAIL TO: {email}")
     print("-" * 60)
@@ -138,7 +159,7 @@ def notify_customer(email, message):
 
 
 # ---------------------------------------------------------------------------
-# Smoke test
+# Smoke test (requires the DB up: `docker compose up -d` then `python init_db.py`)
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
     print(">>> lookup_order('ORD-1001')  (exchange path)")

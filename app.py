@@ -382,5 +382,8 @@ def resolve():
 
 
 if __name__ == "__main__":
+    # Host/port are configurable via env (default 127.0.0.1:5000).
+    host = os.environ.get("HOST", "127.0.0.1")
+    port = int(os.environ.get("PORT", "5000"))
     # threaded=True so the NDJSON stream for one request doesn't block others.
-    app.run(host="127.0.0.1", port=5000, debug=False, threaded=True)
+    app.run(host=host, port=port, debug=False, threaded=True)
