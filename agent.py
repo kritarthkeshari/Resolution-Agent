@@ -122,7 +122,7 @@ def _run_one_tool(tu, verified_order_ids):
     return result
 
 
-def run_agent(user_message, verbose=True):
+def run_agent(user_message, verbose=True, on_event=None):
     """
     Run the hardened ReAct loop for a single customer request.
 
@@ -132,7 +132,25 @@ def run_agent(user_message, verbose=True):
         "tool_calls": [ {name, input, result}, ... ],  # trace of everything run
         "escalated": bool,          # True if the iteration ceiling was hit
       }
+
+    on_event : callable | None
+        Optional observer invoked as the loop progresses, so a UI can render
+        the agent's reasoning live. It receives one dict per event:
+          {"type": "turn",      "n": int, "max": int}
+          {"type": "tool",      "name", "input", "result", "is_error"}
+          {"type": "final",     "text": str}
+          {"type": "escalated", "max": int}
+        The callback is purely observational; it never affects the loop and any
+        exception it raises is swallowed, so instrumentation can never break a
+        resolution.
     """
+    def _emit(event):
+        if on_event is not None:
+            try:
+                on_event(event)
+            except Exception:  # noqa: BLE001 - instrumentation must never break the loop
+                pass
+
     client = anthropic.Anthropic()
 
     messages = [{"role": "user", "content": user_message}]
@@ -142,6 +160,7 @@ def run_agent(user_message, verbose=True):
     for turn in range(1, MAX_ITERATIONS + 1):
         if verbose:
             print(f"\n----- model invocation #{turn}/{MAX_ITERATIONS} -----")
+        _emit({"type": "turn", "n": turn, "max": MAX_ITERATIONS})
 
         response = client.messages.create(
             model=MODEL,
@@ -162,6 +181,7 @@ def run_agent(user_message, verbose=True):
             if verbose:
                 print("\n===== FINAL ANSWER =====")
                 print(final_text)
+            _emit({"type": "final", "text": final_text})
             return {
                 "final_text": final_text,
                 "tool_calls": trace,
@@ -203,6 +223,17 @@ def run_agent(user_message, verbose=True):
             # history, so the running context stays lean on every later turn.
             pruned = prune_payload(tu.name, result)
 
+            is_error = isinstance(result, dict) and result.get("status") == "error"
+            _emit(
+                {
+                    "type": "tool",
+                    "name": tu.name,
+                    "input": tu.input,
+                    "result": pruned,
+                    "is_error": is_error,
+                }
+            )
+
             if verbose:
                 print(f"  tool_result: {json.dumps(pruned)}")
 
@@ -228,6 +259,7 @@ def run_agent(user_message, verbose=True):
     )
     if verbose:
         print("\n" + escalation)
+    _emit({"type": "escalated", "max": MAX_ITERATIONS})
     return {
         "final_text": None,
         "tool_calls": trace,

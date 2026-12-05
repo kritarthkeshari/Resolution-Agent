@@ -48,6 +48,15 @@ def cache_stats():
     return _CACHE.stats()
 
 
+def clear_cache():
+    """Empty the shared read-only cache and reset its hit/miss counters.
+
+    Handy for deterministic demos and tests that want each run to start from a
+    cold cache. Production code would rarely call this.
+    """
+    _CACHE.clear()
+
+
 def dispatch_tool(tool_name, tool_args):
     """
     Safely execute a tool the model requested.
