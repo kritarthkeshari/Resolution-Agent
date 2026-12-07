@@ -1,17 +1,20 @@
-# docker-compose.yml — a local PostgreSQL for the Resolution Agent.
+# docker-compose.yml — local PostgreSQL + Redis for the Resolution Agent.
 # Author: Kritarth Keshari
 #
-# Why Docker: it gives you a real Postgres server without installing anything
-# system-wide. One command brings it up, one tears it down, and the data lives
-# in a named volume so it survives restarts.
+# Why Docker: it gives you a real Postgres server and a real Redis cache without
+# installing anything system-wide. One command brings them up, one tears them
+# down, and the Postgres data lives in a named volume so it survives restarts.
 #
-#   docker compose up -d      # start Postgres in the background
-#   docker compose down       # stop it (keeps the data volume)
-#   docker compose down -v     # stop it AND wipe the data volume
+#   docker compose up -d      # start Postgres + Redis in the background
+#   docker compose down       # stop them (keeps the data volume)
+#   docker compose down -v     # stop them AND wipe the data volume
 #
-# The connection string these settings produce is:
-#   postgresql://postgres:postgres@127.0.0.1:5432/resolution
-# which is exactly db.py's default DATABASE_URL, so no env var is needed locally.
+# The connection strings these settings produce are:
+#   postgresql://postgres:postgres@127.0.0.1:5432/resolution   (db.py DATABASE_URL)
+#   redis://127.0.0.1:6379/0                                   (cache.py REDIS_URL)
+# which are exactly the defaults in db.py / cache.py, so no env var is needed
+# locally. Redis is a CACHE only: if it is not running the app transparently
+# falls back to the in-memory TTL cache, so Postgres is the only hard dependency.
 
 services:
   db:
@@ -27,6 +30,21 @@ services:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d resolution"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7
+    container_name: resolution-cache
+    # --save "" --appendonly no: run as a pure in-memory cache with no disk
+    # persistence. A cache is disposable by design — losing it on restart just
+    # means the next read repopulates it — so there is no volume to manage.
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
       interval: 3s
       timeout: 3s
       retries: 20

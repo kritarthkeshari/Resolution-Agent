@@ -17,7 +17,7 @@ refusal back to the model as state.
 """
 
 import tools
-from cache import TTLCache, make_key
+from cache import get_cache, make_key
 
 # ---------------------------------------------------------------------------
 # Registry whitelist: tool name -> function object
@@ -41,8 +41,10 @@ REGISTRY = {
 # time — they are deliberately absent from this set.
 READ_ONLY_TOOLS = {"lookup_order", "check_inventory"}
 
-# One process-local cache shared by all dispatches (swap for Redis in prod).
-_CACHE = TTLCache()
+# One cache shared by all dispatches. get_cache() returns a Redis-backed shared
+# cache when REDIS_URL points at a reachable server, and otherwise an in-memory
+# cache — the dispatcher code below is identical either way.
+_CACHE = get_cache()
 
 
 def cache_stats():

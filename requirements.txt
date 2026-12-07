@@ -4,3 +4,5 @@
 anthropic>=0.40        # the raw Messages API the agent loop is built on
 flask>=3.0             # serves the API + built React console (app.py)
 psycopg[binary]>=3.1   # PostgreSQL driver used by db.py / tools.py
+redis>=5.0             # shared read-only cache backend (cache.py); optional —
+                       # the app falls back to an in-memory cache without it
