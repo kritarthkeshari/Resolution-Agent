@@ -23,8 +23,10 @@ LOOKUP_ORDER_SCHEMA = {
     "name": "lookup_order",
     "description": (
         "Look up an order by id. Call FIRST, before any action. Returns the "
-        "customer name/email, item_id/name, amount, status, and "
-        "exchange_eligible. Unknown id returns status 'error'."
+        "customer name/email, item_id/name, amount, status, exchange_eligible, "
+        "and exchange_initiated (true if an exchange is ALREADY in flight for "
+        "this order — if so, never exchange again; request a return instead). "
+        "Unknown id returns status 'error'."
     ),
     "input_schema": {
         "type": "object",
@@ -54,6 +56,52 @@ CHECK_INVENTORY_SCHEMA = {
             }
         },
         "required": ["item_id"],
+    },
+}
+
+INITIATE_EXCHANGE_SCHEMA = {
+    "name": "initiate_exchange",
+    "description": (
+        "Initiate a free replacement EXCHANGE for an order. Call ONLY when the "
+        "order is exchange_eligible, the item is available, AND exchange_initiated "
+        "is false. This is idempotent: if an exchange already exists it returns "
+        "status 'error' (exchange_already_initiated) — then request a return "
+        "instead. Returns exchange_reference."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "order_id": {
+                "type": "string",
+                "description": "Order id already confirmed to exist via lookup_order.",
+            }
+        },
+        "required": ["order_id"],
+    },
+}
+
+REQUEST_RETURN_SCHEMA = {
+    "name": "request_return",
+    "description": (
+        "Open a RETURN for an order. Use when the customer asks to exchange an "
+        "order whose exchange was ALREADY initiated (exchange_initiated is true, "
+        "or initiate_exchange reported exchange_already_initiated): do not "
+        "duplicate the exchange — request a return for that order. Returns "
+        "return_reference."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "order_id": {
+                "type": "string",
+                "description": "Order id already confirmed to exist via lookup_order.",
+            },
+            "reason": {
+                "type": "string",
+                "description": "Short reason, e.g. 'exchange already in flight'.",
+            },
+        },
+        "required": ["order_id", "reason"],
     },
 }
 
@@ -109,6 +157,8 @@ NOTIFY_CUSTOMER_SCHEMA = {
 TOOL_SCHEMAS = [
     LOOKUP_ORDER_SCHEMA,
     CHECK_INVENTORY_SCHEMA,
+    INITIATE_EXCHANGE_SCHEMA,
+    REQUEST_RETURN_SCHEMA,
     PROCESS_REFUND_SCHEMA,
     NOTIFY_CUSTOMER_SCHEMA,
 ]

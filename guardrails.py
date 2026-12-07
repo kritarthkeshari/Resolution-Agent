@@ -8,9 +8,11 @@ Author: Kritarth Keshari
 
 NOTE: The model's tool arguments are untrusted input. Before any tool runs,
 these helpers validate the arguments the model supplied against the declared
-schema (required fields present, correct types) and enforce the critical
-money-safety rule: a financial refund may only be issued for an order id that
-has already been SUCCESSFULLY looked up in this session. A validation failure
+schema (required fields present, correct types) and enforce two critical rules:
+the money-safety rule — a financial refund may only be issued for an order id
+that has already been SUCCESSFULLY looked up in this session — and the
+idempotency rule — an exchange may be initiated for an order at most once, so a
+repeated exchange request is redirected to a return. A validation failure
 is returned as a structured error payload (never raised) so the agent loop can
 feed it back into the conversation and let the model self-correct.
 """
@@ -101,6 +103,34 @@ def validate_tool_args(tool_name, tool_args):
                 ),
             }
 
+    return True, None
+
+
+def check_exchange_allowed(tool_args, exchanged_order_ids):
+    """
+    Idempotency gate: an exchange may be initiated for an order at most once.
+
+    `exchanged_order_ids` is the set of orders already known to have an exchange
+    in flight this session — populated from any lookup_order that reported
+    exchange_initiated=true, and from any initiate_exchange that already
+    succeeded. If the model tries to initiate an exchange for an order in that
+    set, this blocks it and tells the model to request a return instead, so a
+    repeated "please exchange" never produces a duplicate exchange.
+
+    Returns (ok, error_payload) in the same shape as validate_tool_args.
+    """
+    order_id = tool_args.get("order_id")
+    if order_id in exchanged_order_ids:
+        return False, {
+            "status": "error",
+            "error": "exchange_already_initiated",
+            "message": (
+                f"Exchange refused: an exchange has already been initiated for "
+                f"order '{order_id}'. Do not initiate another exchange — call "
+                f"request_return for this order instead."
+            ),
+            "order_id": order_id,
+        }
     return True, None
 
 

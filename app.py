@@ -40,7 +40,7 @@ from flask import Flask, Response, request, send_from_directory
 
 import tools
 from dispatcher import dispatch_tool, cache_stats, clear_cache
-from guardrails import validate_tool_args, check_refund_allowed
+from guardrails import validate_tool_args, check_refund_allowed, check_exchange_allowed
 from middleware import prune_payload
 
 # Serve the built React app (frontend/dist) when it exists. In development the
@@ -92,6 +92,14 @@ def _sample_orders():
             "text": "Order ORD-1003 is defective, I want this resolved.",
         },
         {
+            "id": "ORD-1004",
+            "customer": "Noah Fischer",
+            "item": "Cotton T-Shirt",
+            "outcome": "return",
+            "hint": "exchange already initiated",
+            "text": "Hi, please exchange my order ORD-1004 — it arrived damaged.",
+        },
+        {
             "id": "ORD-9999",
             "customer": "—",
             "item": "unknown",
@@ -114,11 +122,12 @@ def _demo_events(message):
     """
     clear_cache()  # cold cache for a clean, repeatable demo
     verified_order_ids = set()
+    exchanged_order_ids = set()  # orders with an exchange in flight (idempotency)
     pace = 0.5  # seconds between steps, so the UI can breathe
     turn = 0
 
     def run_tool(name, args):
-        """Validate + (refund-gate) + dispatch + prune one tool, as the loop does."""
+        """Validate + (refund/exchange gates) + dispatch + prune one tool, as the loop does."""
         before = cache_stats()["hits"]
         ok, err = validate_tool_args(name, args)
         if not ok:
@@ -127,14 +136,19 @@ def _demo_events(message):
             ok, err = check_refund_allowed(args, verified_order_ids)
             if not ok:
                 return err, err, False
+        if name == "initiate_exchange":
+            ok, err = check_exchange_allowed(args, exchanged_order_ids)
+            if not ok:
+                return err, err, False
         result = dispatch_tool(name, args)
         cached = cache_stats()["hits"] > before
-        if (
-            name == "lookup_order"
-            and isinstance(result, dict)
-            and result.get("status") == "success"
-        ):
-            verified_order_ids.add(result.get("order_id"))
+        if isinstance(result, dict) and result.get("status") == "success":
+            if name == "lookup_order":
+                verified_order_ids.add(result.get("order_id"))
+                if result.get("exchange_initiated"):
+                    exchanged_order_ids.add(result.get("order_id"))
+            elif name == "initiate_exchange":
+                exchanged_order_ids.add(result.get("order_id"))
         return result, prune_payload(name, result), cached
 
     def tool_event(name, args):
@@ -199,11 +213,35 @@ def _demo_events(message):
     item = lookup_pruned.get("item_name")
     amount = lookup_pruned.get("amount")
     eligible = lookup_pruned.get("exchange_eligible")
+    already_exchanged = lookup_pruned.get("exchange_initiated")
 
     resolution = None
     refund_ref = None
+    exchange_ref = None
+    return_ref = None
 
-    if eligible:
+    if already_exchanged:
+        # --- Idempotency: an exchange is already in flight for this order. ---
+        # The customer is asking (again) to exchange, but re-exchanging would
+        # duplicate the action. We open a RETURN for the order instead.
+        resolution = "return"
+        for ev in tool_event(
+            "request_return",
+            {"order_id": order_id, "reason": "exchange already initiated"},
+        ):
+            yield ev
+        return_result, _, _ = tool_event.last
+        return_ref = return_result.get("return_reference")
+        body = (
+            f"Hi {name}, thanks for getting in touch about your {item} "
+            f"(order {order_id}). An exchange for this order was already set up, "
+            f"so rather than start a second one we've opened a return for you "
+            f"(ref {return_ref}). You'll receive the return label by email "
+            f"shortly.\n\n— Support"
+        )
+        for ev in tool_event("notify_customer", {"email": email, "message": body}):
+            yield ev
+    elif eligible:
         # --- Step 2: eligible -> check stock before deciding. ---
         for ev in tool_event("check_inventory", {"item_id": item_id}):
             yield ev
@@ -212,11 +250,16 @@ def _demo_events(message):
 
         if available:
             resolution = "exchange"
+            for ev in tool_event("initiate_exchange", {"order_id": order_id}):
+                yield ev
+            exchange_result, _, _ = tool_event.last
+            exchange_ref = exchange_result.get("exchange_reference")
             body = (
                 f"Hi {name}, thanks for flagging the issue with your {item} "
                 f"(order {order_id}). Good news — it's eligible for an exchange "
                 f"and we have it in stock, so a free replacement is on its way at "
-                f"no cost to you. Tracking details will follow shortly.\n\n— Support"
+                f"no cost to you (ref {exchange_ref}). Tracking details will "
+                f"follow shortly.\n\n— Support"
             )
             for ev in tool_event("notify_customer", {"email": email, "message": body}):
                 yield ev
@@ -263,7 +306,14 @@ def _demo_events(message):
         text = (
             f"All sorted, {name}. Order {order_id} ({item}) qualified for an "
             f"exchange and the item was in stock, so a free replacement is on its "
-            f"way — no refund needed. A confirmation email has gone to {email}."
+            f"way (ref {exchange_ref}) — no refund needed. A confirmation email "
+            f"has gone to {email}."
+        )
+    elif resolution == "return":
+        text = (
+            f"All sorted, {name}. Order {order_id} ({item}) already had an "
+            f"exchange in flight, so instead of starting another one I opened a "
+            f"return for you (ref {return_ref}) and emailed the details to {email}."
         )
     else:
         text = (
@@ -282,6 +332,8 @@ def _demo_events(message):
             "order_id": order_id,
             "amount": amount,
             "refund_reference": refund_ref,
+            "exchange_reference": exchange_ref,
+            "return_reference": return_ref,
         },
     }
 

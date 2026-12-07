@@ -41,6 +41,7 @@ KEEP_FIELDS = {
         "item_name",        # used in the summary / email
         "amount",           # informative for refund + summary
         "exchange_eligible",  # drives the exchange-vs-refund decision
+        "exchange_initiated",  # idempotency: true -> return instead of exchange
         # dropped: "order_status"  (over-fetch — never used downstream)
     },
     "check_inventory": {
@@ -48,6 +49,17 @@ KEEP_FIELDS = {
         "item_id",
         "stock_count",
         "available",        # drives the exchange-vs-refund decision
+    },
+    "initiate_exchange": {
+        "status",
+        "order_id",
+        "exchange_reference",
+    },
+    "request_return": {
+        "status",
+        "order_id",
+        "return_reference",
+        # dropped: "reason"  (the model supplied it; echoing it back is waste)
     },
     "process_refund": {
         "status",

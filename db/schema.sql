@@ -9,6 +9,13 @@
 --   orders         one row per order, pointing at an item by foreign key.
 --   refunds        an append-only audit log — process_refund writes here.
 --   notifications  an append-only log — notify_customer writes here.
+--   exchanges      ONE row per order (UNIQUE) — initiate_exchange writes here.
+--                  This table is the source of truth for idempotency: because
+--                  order_id is UNIQUE, the database itself makes it impossible
+--                  to initiate a second exchange for the same order.
+--   returns        an append-only audit log — request_return writes here. When
+--                  a customer asks to exchange an order that already has an
+--                  exchange in flight, the agent requests a RETURN instead.
 --
 -- Every statement is idempotent (IF NOT EXISTS), so init_db.py can run this
 -- as many times as you like without error.
@@ -62,4 +69,30 @@ CREATE TABLE IF NOT EXISTS notifications (
     email      TEXT        NOT NULL,
     message    TEXT        NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- ---------------------------------------------------------------------------
+-- exchanges: the idempotency table. initiate_exchange INSERTs one row per
+-- order. order_id is UNIQUE, so a second exchange for the same order is
+-- rejected by the database — exchanges are idempotent by construction. The
+-- presence of a row here is what lookup_order reports as `exchange_initiated`.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS exchanges (
+    id                 BIGSERIAL PRIMARY KEY,
+    order_id           TEXT        NOT NULL UNIQUE REFERENCES orders (order_id),
+    exchange_reference TEXT        NOT NULL,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- ---------------------------------------------------------------------------
+-- returns: an audit trail of return requests. request_return INSERTs one row
+-- per return. This is the resolution the agent falls back to when a customer
+-- asks to exchange an order whose exchange was already initiated.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS returns (
+    id               BIGSERIAL PRIMARY KEY,
+    order_id         TEXT        NOT NULL REFERENCES orders (order_id),
+    return_reference TEXT        NOT NULL,
+    reason           TEXT,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
 );

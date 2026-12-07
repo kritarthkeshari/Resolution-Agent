@@ -37,12 +37,13 @@ import anthropic
 
 from schemas import TOOL_SCHEMAS
 from dispatcher import dispatch_tool
-from guardrails import validate_tool_args, check_refund_allowed
+from guardrails import validate_tool_args, check_refund_allowed, check_exchange_allowed
 from middleware import prune_payload
 
-# Lock guarding the shared verified_order_ids set, since multiple tool calls in
-# one turn may run on separate threads (optimization 3).
-_VERIFIED_LOCK = threading.Lock()
+# Lock guarding the shared per-session state sets (verified + exchanged order
+# ids), since multiple tool calls in one turn may run on separate threads
+# (optimization 3).
+_STATE_LOCK = threading.Lock()
 
 # Current Claude model id (Claude 5 family). Haiku is the fastest, cheapest
 # option; swap for "claude-sonnet-5-5" (stronger) or another id if you prefer.
@@ -62,15 +63,22 @@ SYSTEM_PROMPT = (
     "customer's reported order issue autonomously using the tools; decide "
     "which to call and in what order yourself.\n\n"
     "Steps:\n"
-    "1. lookup_order to get details + exchange_eligible.\n"
+    "1. lookup_order to get details, exchange_eligible, and exchange_initiated.\n"
     "2. If exchange_eligible, check_inventory for the item.\n"
-    "3. Resolve: if exchange_eligible AND available -> confirm an EXCHANGE "
-    "(no refund); otherwise -> process_refund to the original payment method.\n"
+    "3. Resolve:\n"
+    "   - If exchange_eligible AND available AND NOT exchange_initiated -> "
+    "initiate_exchange (no refund).\n"
+    "   - If exchange_initiated is already true (an exchange is in flight) -> "
+    "do NOT exchange again; request_return for that order instead "
+    "(idempotency).\n"
+    "   - Otherwise (not eligible, or not available) -> process_refund to the "
+    "original payment method.\n"
     "4. Always notify_customer with a summary, then give the customer a short "
     "polite summary.\n\n"
     "If the order id is not found, do not guess or retry — explain it was not "
     "found and ask the customer to verify it. Never refund an order you have "
-    "not successfully looked up."
+    "not successfully looked up. Never initiate a second exchange for an order "
+    "that already has one — request a return instead."
 )
 
 
@@ -86,14 +94,18 @@ def _extract_text(response):
     ).strip()
 
 
-def _run_one_tool(tu, verified_order_ids):
+def _run_one_tool(tu, verified_order_ids, exchanged_order_ids):
     """
     Validate and execute a single model tool request, returning a structured
     result payload. Never raises — all failures come back as 'error' payloads
     so they can be fed back into the conversation state.
 
-    Side effect: records a successfully looked-up order id in verified_order_ids
-    so a later refund can be authorized.
+    Side effects (both lock-guarded, since tool calls in one turn may run on
+    parallel threads):
+      * records a successfully looked-up order id in verified_order_ids so a
+        later refund can be authorized;
+      * records an order whose exchange is in flight in exchanged_order_ids so a
+        repeated exchange is blocked and redirected to a return (idempotency).
     """
     # --- Guardrail 1: validate the model-supplied arguments. ---
     ok, err = validate_tool_args(tu.name, tu.input)
@@ -106,18 +118,31 @@ def _run_one_tool(tu, verified_order_ids):
         if not ok:
             return err
 
+    # --- Guardrail 3: idempotency — never exchange the same order twice. ---
+    if tu.name == "initiate_exchange":
+        with _STATE_LOCK:
+            snapshot = set(exchanged_order_ids)
+        ok, err = check_exchange_allowed(tu.input, snapshot)
+        if not ok:
+            return err
+
     # --- Execute via the safe dispatcher (whitelist enforced there). ---
     result = dispatch_tool(tu.name, tu.input)
 
-    # Track verified orders so refunds can later be authorized. Guarded by a
-    # lock because tool calls in one turn may execute on parallel threads.
-    if (
-        tu.name == "lookup_order"
-        and isinstance(result, dict)
-        and result.get("status") == "success"
-    ):
-        with _VERIFIED_LOCK:
-            verified_order_ids.add(result.get("order_id"))
+    if isinstance(result, dict) and result.get("status") == "success":
+        # Track verified orders so refunds can later be authorized.
+        if tu.name == "lookup_order":
+            with _STATE_LOCK:
+                verified_order_ids.add(result.get("order_id"))
+                # An exchange already in flight at lookup time is the DB truth
+                # the agent must honor — seed the idempotency set from it.
+                if result.get("exchange_initiated"):
+                    exchanged_order_ids.add(result.get("order_id"))
+        # A fresh exchange we just initiated also makes further exchanges for
+        # this order idempotent for the rest of the session.
+        elif tu.name == "initiate_exchange":
+            with _STATE_LOCK:
+                exchanged_order_ids.add(result.get("order_id"))
 
     return result
 
@@ -155,6 +180,7 @@ def run_agent(user_message, verbose=True, on_event=None):
 
     messages = [{"role": "user", "content": user_message}]
     verified_order_ids = set()
+    exchanged_order_ids = set()  # orders with an exchange in flight (idempotency)
     trace = []
 
     for turn in range(1, MAX_ITERATIONS + 1):
@@ -199,12 +225,16 @@ def run_agent(user_message, verbose=True, on_event=None):
         # notify each depend on the previous — so the model usually emits one
         # tool per turn; the speed-up appears whenever it emits two or more.)
         if len(tool_uses) == 1:
-            results = [_run_one_tool(tool_uses[0], verified_order_ids)]
+            results = [
+                _run_one_tool(tool_uses[0], verified_order_ids, exchanged_order_ids)
+            ]
         else:
             with ThreadPoolExecutor(max_workers=len(tool_uses)) as pool:
                 results = list(
                     pool.map(
-                        lambda tu: _run_one_tool(tu, verified_order_ids),
+                        lambda tu: _run_one_tool(
+                            tu, verified_order_ids, exchanged_order_ids
+                        ),
                         tool_uses,
                     )
                 )

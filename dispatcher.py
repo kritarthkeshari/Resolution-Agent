@@ -27,6 +27,8 @@ from cache import TTLCache, make_key
 REGISTRY = {
     "lookup_order": tools.lookup_order,
     "check_inventory": tools.check_inventory,
+    "initiate_exchange": tools.initiate_exchange,
+    "request_return": tools.request_return,
     "process_refund": tools.process_refund,
     "notify_customer": tools.notify_customer,
 }

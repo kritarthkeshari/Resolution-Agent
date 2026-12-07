@@ -13,8 +13,11 @@ These four functions used to read and write two in-memory Python dicts
 (_ORDERS and _INVENTORY). Those are gone. Each function now runs a real SQL
 query against PostgreSQL through db.connect():
 
-    lookup_order     SELECT an order (joined to its item for the name)
+    lookup_order     SELECT an order (joined to its item for the name), plus a
+                     derived exchange_initiated flag (EXISTS in exchanges)
     check_inventory  SELECT an item's stock level
+    initiate_exchange INSERT a row into the exchanges table (idempotent)
+    request_return   INSERT a row into the returns audit log
     process_refund   INSERT a row into the refunds audit log
     notify_customer  INSERT a row into the notifications audit log
 
@@ -36,7 +39,14 @@ from db import connect
 # Read tools
 # ---------------------------------------------------------------------------
 def lookup_order(order_id):
-    """Look up a customer order by its id. Returns structured order details."""
+    """Look up a customer order by its id. Returns structured order details.
+
+    `exchange_initiated` is DERIVED, never stored on the order row: it is true
+    exactly when a row for this order exists in the exchanges table. This is the
+    idempotency signal the agent must read before (re-)initiating an exchange —
+    if an exchange is already in flight, the resolution is a return, not a
+    second exchange.
+    """
     with connect() as conn, conn.cursor() as cur:
         cur.execute(
             """
@@ -47,7 +57,10 @@ def lookup_order(order_id):
                    i.item_name,
                    o.amount,
                    o.status AS order_status,
-                   o.exchange_eligible
+                   o.exchange_eligible,
+                   EXISTS (
+                       SELECT 1 FROM exchanges e WHERE e.order_id = o.order_id
+                   ) AS exchange_initiated
             FROM orders o
             JOIN items i ON i.item_id = o.item_id
             WHERE o.order_id = %s
@@ -72,6 +85,7 @@ def lookup_order(order_id):
         "amount": float(order["amount"]),  # Decimal -> float for JSON
         "order_status": order["order_status"],
         "exchange_eligible": order["exchange_eligible"],
+        "exchange_initiated": order["exchange_initiated"],  # idempotency signal
     }
 
 
@@ -102,6 +116,95 @@ def check_inventory(item_id):
 # ---------------------------------------------------------------------------
 # Write tools (side-effecting — never cached)
 # ---------------------------------------------------------------------------
+def initiate_exchange(order_id):
+    """Initiate an exchange for an order — IDEMPOTENTLY.
+
+    Writes exactly one row into the exchanges table. Because exchanges.order_id
+    is UNIQUE, a second attempt for the same order can never create a duplicate:
+    this function detects the existing exchange up front and returns a structured
+    'exchange_already_initiated' error that tells the caller to request a RETURN
+    instead. That is the database-level belt-and-braces behind the agent's own
+    idempotency guard — the exchange can be requested any number of times and the
+    world still ends up with at most one exchange per order.
+    """
+    with connect() as conn, conn.cursor() as cur:
+        # The order must exist before we act on it.
+        cur.execute("SELECT order_id FROM orders WHERE order_id = %s", (order_id,))
+        if cur.fetchone() is None:
+            return {
+                "status": "error",
+                "error": "order_not_found",
+                "message": f"Cannot exchange unknown order '{order_id}'.",
+            }
+
+        # Idempotency check: has an exchange already been initiated?
+        cur.execute(
+            "SELECT exchange_reference FROM exchanges WHERE order_id = %s",
+            (order_id,),
+        )
+        existing = cur.fetchone()
+        if existing is not None:
+            return {
+                "status": "error",
+                "error": "exchange_already_initiated",
+                "message": (
+                    f"An exchange ({existing['exchange_reference']}) was already "
+                    f"initiated for order '{order_id}'. Do not initiate another "
+                    f"exchange — request a return for this order instead."
+                ),
+                "order_id": order_id,
+                "exchange_reference": existing["exchange_reference"],
+            }
+
+        # Deterministic reference derived from the order id (e.g. EXC-1001).
+        exchange_reference = f"EXC-{order_id.split('-')[-1]}"
+        cur.execute(
+            "INSERT INTO exchanges (order_id, exchange_reference) VALUES (%s, %s)",
+            (order_id, exchange_reference),
+        )
+        # `with connect()` commits automatically on a clean exit.
+
+    return {
+        "status": "success",
+        "order_id": order_id,
+        "exchange_reference": exchange_reference,
+    }
+
+
+def request_return(order_id, reason):
+    """Request a return for an order: records it in the returns audit log.
+
+    This is the resolution the agent falls back to when a customer asks to
+    exchange an order whose exchange has already been initiated (idempotency):
+    rather than duplicating the exchange, we open a return for that order.
+    """
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute("SELECT order_id FROM orders WHERE order_id = %s", (order_id,))
+        if cur.fetchone() is None:
+            return {
+                "status": "error",
+                "error": "order_not_found",
+                "message": f"Cannot open a return for unknown order '{order_id}'.",
+            }
+
+        # Deterministic reference derived from the order id (e.g. RET-1004).
+        return_reference = f"RET-{order_id.split('-')[-1]}"
+        cur.execute(
+            """
+            INSERT INTO returns (order_id, return_reference, reason)
+            VALUES (%s, %s, %s)
+            """,
+            (order_id, return_reference, reason),
+        )
+
+    return {
+        "status": "success",
+        "order_id": order_id,
+        "return_reference": return_reference,
+        "reason": reason,
+    }
+
+
 def process_refund(order_id, reason):
     """Issue a refund: records it in the refunds audit log and returns details."""
     with connect() as conn, conn.cursor() as cur:
@@ -176,6 +279,14 @@ if __name__ == "__main__":
 
     print(">>> check_inventory('ITM-HEADPHONES')  (out of stock)")
     print(check_inventory("ITM-HEADPHONES"))
+    print()
+
+    print(">>> initiate_exchange('ORD-1004')  (idempotency: already initiated)")
+    print(initiate_exchange("ORD-1004"))
+    print()
+
+    print(">>> request_return('ORD-1004', 'exchange already in flight')")
+    print(request_return("ORD-1004", "exchange already in flight"))
     print()
 
     print(">>> process_refund('ORD-1002', 'replacement unavailable')")

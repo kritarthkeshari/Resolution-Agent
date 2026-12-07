@@ -51,6 +51,7 @@ def main():
     names = _tool_names(out)
     results.append(_check("read the order (lookup_order)", "lookup_order" in names))
     results.append(_check("inspected inventory (check_inventory)", "check_inventory" in names))
+    results.append(_check("initiated an exchange (initiate_exchange)", "initiate_exchange" in names))
     results.append(_check("did NOT refund (exchange path)", "process_refund" not in names))
     results.append(_check("sent confirmation email (notify_customer)", "notify_customer" in names))
     results.append(_check("gave a final summary", bool(out["final_text"])))
@@ -77,6 +78,22 @@ def main():
     names = _tool_names(out)
     results.append(_check("read the order (lookup_order)", "lookup_order" in names))
     results.append(_check("issued a refund (process_refund)", "process_refund" in names))
+    results.append(_check("sent confirmation email (notify_customer)", "notify_customer" in names))
+    results.append(_check("gave a final summary", bool(out["final_text"])))
+
+    # -- Criterion: IDEMPOTENCY — exchange already initiated -> RETURN --------
+    # ORD-1004: t-shirt, eligible, in stock, but an exchange is ALREADY in
+    # flight. Re-asking to exchange must NOT create a second exchange; the agent
+    # must request a return instead (and still never refund).
+    out = run_case(
+        "ORD-1004 — exchange already initiated -> RETURN (idempotency)",
+        "Hi, please exchange my order ORD-1004 — it arrived damaged.",
+    )
+    names = _tool_names(out)
+    results.append(_check("read the order (lookup_order)", "lookup_order" in names))
+    results.append(_check("requested a return (request_return)", "request_return" in names))
+    results.append(_check("did NOT initiate a second exchange", "initiate_exchange" not in names))
+    results.append(_check("did NOT refund", "process_refund" not in names))
     results.append(_check("sent confirmation email (notify_customer)", "notify_customer" in names))
     results.append(_check("gave a final summary", bool(out["final_text"])))
 
