@@ -47,12 +47,11 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
 
-      # 3. Install the project's dependencies.
+      # 3. Install the project's dependencies (runtime + test tooling).
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install flake8
+          pip install -r requirements-dev.txt
 
       # 4. Lint: fail only on real errors (syntax errors, undefined names).
       - name: Lint with flake8
@@ -65,6 +64,13 @@ jobs:
       # 5. Sanity check: make sure every Python file at least compiles.
       - name: Byte-compile all modules
         run: python -m compileall -q .
+
+      # 6. Run the fast, offline unit tests (no API key / database needed).
+      #    These are the behavioural checks that gate every push. The live
+      #    acceptance test (test_acceptance.py) is excluded via pytest.ini and
+      #    runs only in the opt-in `acceptance` job below.
+      - name: Run unit tests
+        run: pytest
 
   # =========================================================================
   # JOB 2 — React / Vite frontend

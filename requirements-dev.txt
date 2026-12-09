@@ -1,0 +1,10 @@
+# Development / CI-only dependencies for the Decision-Making Resolution Agent.
+# These are NOT needed to run the app, only to test and lint it.
+# Install with:  python -m pip install -r requirements-dev.txt
+#
+# (The runtime dependencies live in requirements.txt.)
+
+-r requirements.txt
+
+pytest>=8.0     # the unit-test runner used by the offline tests in tests/
+flake8>=7.0     # linter run in CI (see .github/workflows/ci.yml)
