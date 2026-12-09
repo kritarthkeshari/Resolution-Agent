@@ -48,9 +48,15 @@ psycopg.errors.QueryCanceled, which the dispatcher turns into a structured
 """
 
 import os
+import re
+import time
 
 import psycopg
 from psycopg.rows import dict_row
+
+from log import get_logger
+
+logger = get_logger("db")
 
 DEFAULT_URL = "postgresql://postgres:postgres@127.0.0.1:5432/resolution"
 
@@ -58,6 +64,58 @@ DATABASE_URL = os.environ.get("DATABASE_URL", DEFAULT_URL)
 
 CONNECT_TIMEOUT_S = int(os.environ.get("DB_CONNECT_TIMEOUT", "5"))
 STATEMENT_TIMEOUT_MS = int(os.environ.get("DB_STATEMENT_TIMEOUT_MS", "5000"))
+
+# OBSERVABILITY — a query slower than this is logged at WARNING (db_slow_query);
+# every query is logged at DEBUG (db_query). Set LOG_LEVEL=DEBUG to see them all.
+SLOW_QUERY_MS = float(os.environ.get("DB_SLOW_QUERY_MS", "200"))
+
+_WS_RE = re.compile(r"\s+")
+
+
+def _statement_label(query):
+    """First ~80 chars of the SQL text, whitespace-collapsed. Parameters are
+    NEVER logged — they hold order ids, e-mails and amounts."""
+    text = query if isinstance(query, str) else type(query).__name__
+    return _WS_RE.sub(" ", text).strip()[:80]
+
+
+class _LoggedCursor(psycopg.Cursor):
+    """A psycopg cursor that times every execute() and logs the outcome."""
+
+    def execute(self, query, params=None, **kwargs):
+        t0 = time.perf_counter()
+        try:
+            result = super().execute(query, params, **kwargs)
+        except psycopg.errors.QueryCanceled:
+            logger.error(
+                "db_statement_timeout",
+                statement=_statement_label(query),
+                timeout_ms=STATEMENT_TIMEOUT_MS,
+                duration_ms=_ms(t0),
+            )
+            raise
+        except psycopg.Error as exc:
+            logger.error(
+                "db_query_failed",
+                statement=_statement_label(query),
+                exc_type=type(exc).__name__,
+                sqlstate=getattr(exc, "sqlstate", None),
+                duration_ms=_ms(t0),
+            )
+            raise
+        duration_ms = _ms(t0)
+        level = "warning" if duration_ms >= SLOW_QUERY_MS else "debug"
+        getattr(logger, level)(
+            "db_slow_query" if level == "warning" else "db_query",
+            statement=_statement_label(query),
+            rows=self.rowcount,
+            duration_ms=duration_ms,
+        )
+        return result
+
+
+def _ms(t0):
+    return round((time.perf_counter() - t0) * 1000, 1)
 
 
 def connect():
@@ -71,9 +129,24 @@ def connect():
             cur.execute("SELECT ...", (arg,))
             row = cur.fetchone()
     """
-    return psycopg.connect(
-        DATABASE_URL,
-        row_factory=dict_row,
-        connect_timeout=CONNECT_TIMEOUT_S,
-        options=f"-c statement_timeout={STATEMENT_TIMEOUT_MS}",
-    )
+    t0 = time.perf_counter()
+    try:
+        return psycopg.connect(
+            DATABASE_URL,
+            row_factory=dict_row,
+            cursor_factory=_LoggedCursor,
+            connect_timeout=CONNECT_TIMEOUT_S,
+            options=f"-c statement_timeout={STATEMENT_TIMEOUT_MS}",
+        )
+    except psycopg.Error as exc:
+        # Host/port only — the URL itself contains the password.
+        info = psycopg.conninfo.conninfo_to_dict(DATABASE_URL)
+        logger.error(
+            "db_connect_failed",
+            host=info.get("host"),
+            port=info.get("port"),
+            dbname=info.get("dbname"),
+            exc_type=type(exc).__name__,
+            duration_ms=_ms(t0),
+        )
+        raise

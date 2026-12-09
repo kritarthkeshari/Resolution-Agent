@@ -29,20 +29,32 @@ Run:
     python app.py          # then open http://127.0.0.1:5000
 """
 
+import contextvars
 import json
 import os
 import queue
 import re
 import threading
 import time
+import uuid
 
-from flask import Flask, Response, request, send_from_directory
+from flask import Flask, Response, g, request, send_from_directory
+from werkzeug.exceptions import HTTPException
 
-import tools
-from dispatcher import dispatch_tool, cache_stats, clear_cache
-from guardrails import validate_tool_args, check_refund_allowed, check_exchange_allowed
-from middleware import prune_payload
-from ratelimit import RateLimiter
+# Logging is configured before the other project modules are imported, so their
+# start-up messages (e.g. "Redis unavailable, using in-memory backend") are
+# already structured JSON.
+from log import configure_logging, get_logger, log_context, bind_context, unbind_context
+
+configure_logging()
+
+import tools  # noqa: E402
+from dispatcher import dispatch_tool, cache_stats, clear_cache  # noqa: E402
+from guardrails import validate_tool_args, check_refund_allowed, check_exchange_allowed  # noqa: E402
+from middleware import prune_payload  # noqa: E402
+from ratelimit import RateLimiter  # noqa: E402
+
+logger = get_logger("api")
 
 # Serve the built React app (frontend/dist) when it exists. In development the
 # Vite dev server (npm run dev, port 5173) serves the UI and proxies /api here,
@@ -60,6 +72,79 @@ MAX_ITERATIONS = int(os.environ.get("AGENT_MAX_ITERATIONS", "5"))
 _LIMITER = RateLimiter()
 
 _ORDER_RE = re.compile(r"ORD-\d+", re.IGNORECASE)
+
+# Client-supplied correlation ids are accepted only in a safe shape, so a caller
+# can't inject newlines or huge values into the logs.
+_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+_VALID_MODES = {"demo", "live"}
+
+
+# ---------------------------------------------------------------------------
+# Observability middleware: request_id + session_id + one access-log line.
+# ---------------------------------------------------------------------------
+def _safe_id(value):
+    return value if value and _ID_RE.match(value) else None
+
+
+@app.before_request
+def _start_request_log():
+    g.t0 = time.perf_counter()
+    # Reuse an upstream id (load balancer / client) or mint one.
+    g.request_id = _safe_id(request.headers.get("X-Request-ID")) or uuid.uuid4().hex
+    # Set once per browser tab by the frontend; links many requests to one user.
+    g.session_id = _safe_id(request.headers.get("X-Session-ID"))
+    g.log_token = bind_context(request_id=g.request_id, session_id=g.session_id)
+
+
+def _access_log(status, duration_ms, **extra):
+    # API calls at INFO; static assets / index at DEBUG so they don't drown it.
+    level = "info" if request.path.startswith("/api/") else "debug"
+    if status >= 500:
+        level = "error"
+    elif status >= 400:
+        level = "warning"
+    getattr(logger, level)(
+        "http_request",
+        method=request.method,
+        path=request.path,
+        http_status=status,
+        duration_ms=duration_ms,
+        client_ip=_client_identity(),
+        **extra,
+    )
+
+
+@app.after_request
+def _finish_request_log(response):
+    response.headers["X-Request-ID"] = g.get("request_id", "")
+    # A streamed response is still being generated here; its access-log line is
+    # written by the stream itself once the body has finished (see resolve()).
+    if not response.is_streamed:
+        _access_log(response.status_code, _ms_since(g.get("t0")))
+    return response
+
+
+@app.teardown_request
+def _clear_request_log(_exc):
+    token = g.pop("log_token", None)
+    if token is not None:
+        try:
+            unbind_context(token)
+        except ValueError:
+            pass  # token from another context (shouldn't happen); ignore
+
+
+@app.errorhandler(Exception)
+def _unhandled(exc):
+    """Last line of defence: log the traceback, return JSON (never an HTML 500)."""
+    if isinstance(exc, HTTPException):
+        return exc  # 404 / 405 etc. are normal responses, not crashes
+    logger.exception("unhandled_exception", path=request.path)
+    return {"error": "internal_error", "request_id": g.get("request_id")}, 500
+
+
+def _ms_since(t0):
+    return round((time.perf_counter() - t0) * 1000, 1) if t0 else None
 
 
 # ---------------------------------------------------------------------------
@@ -358,11 +443,15 @@ def _live_events(message):
         try:
             run_agent(message, verbose=False, on_event=q.put)
         except Exception as exc:  # noqa: BLE001 - surface any failure to the UI
+            logger.exception("agent_worker_failed")
             q.put({"type": "error", "message": f"{type(exc).__name__}: {exc}"})
         finally:
             q.put(DONE)
 
-    threading.Thread(target=worker, daemon=True).start()
+    # Threads don't inherit contextvars: run the worker inside a copy of this
+    # context so its log lines keep the request_id / session_id.
+    ctx = contextvars.copy_context()
+    threading.Thread(target=ctx.run, args=(worker,), daemon=True).start()
 
     while True:
         event = q.get()
@@ -413,6 +502,17 @@ def _client_identity():
     return request.remote_addr or "unknown"
 
 
+def _validation_error(field, detail, headers):
+    """422 Unprocessable Entity for a bad request body, logged as a WARNING."""
+    logger.warning("validation_error", field=field, detail=detail)
+    return (
+        {"error": "validation_error", "field": field, "message": detail,
+         "request_id": g.request_id},
+        422,
+        headers,
+    )
+
+
 @app.post("/api/resolve")
 def resolve():
     # --- Inbound rate limit: checked before any agent or DB work happens. ---
@@ -422,9 +522,17 @@ def resolve():
         "X-RateLimit-Remaining": str(decision.remaining),
     }
     if not decision.allowed:
+        logger.warning(
+            "rate_limited",
+            client_ip=_client_identity(),
+            limit=decision.limit,
+            window_s=_LIMITER.window_s,
+            retry_after=decision.retry_after,
+        )
         return (
             {
                 "error": "rate_limited",
+                "request_id": g.request_id,
                 "message": (
                     f"Too many resolution requests. The limit is {decision.limit} "
                     f"per {_LIMITER.window_s}s - please try again in "
@@ -436,36 +544,79 @@ def resolve():
             {**rl_headers, "Retry-After": str(decision.retry_after)},
         )
 
-    payload = request.get_json(silent=True) or {}
-    message = (payload.get("message") or "").strip()
+    # --- Input validation (client layer): 422 = well-formed but invalid body. ---
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return _validation_error("body", "body must be a JSON object", rl_headers)
+    raw_message = payload.get("message")
+    if raw_message is not None and not isinstance(raw_message, str):
+        return _validation_error("message", "message must be a string", rl_headers)
+    message = (raw_message or "").strip()
     mode = payload.get("mode") or "demo"
 
     if not message:
-        return {"error": "empty_message"}, 400, rl_headers
+        return _validation_error("message", "message must not be empty", rl_headers)
+    if mode not in _VALID_MODES:
+        return _validation_error("mode", f"mode must be one of {sorted(_VALID_MODES)}", rl_headers)
 
     live_available = bool(os.environ.get("ANTHROPIC_API_KEY"))
     use_live = mode == "live" and live_available
     effective_mode = "live" if use_live else "demo"
 
+    # The body below runs AFTER this view returns (and after teardown), so the
+    # values it needs for logging are captured now and re-bound inside it.
+    t0, request_id, session_id = g.t0, g.request_id, g.session_id
+    method, path, client_ip = request.method, request.path, _client_identity()
+
+    logger.info(
+        "resolve_started",
+        mode=effective_mode,
+        requested_mode=mode,
+        message_chars=len(message),  # length only — never the customer's text
+    )
+
     def stream():
-        yield _ndjson({"type": "start", "mode": effective_mode, "model": MODEL_LABEL})
-        if mode == "live" and not live_available:
-            yield _ndjson(
-                {
-                    "type": "notice",
-                    "text": "No ANTHROPIC_API_KEY found — running the deterministic demo instead.",
-                }
-            )
-        try:
-            source = _live_events(message) if use_live else _demo_events(message)
-            for event in source:
-                yield _ndjson(event)
-        except Exception as exc:  # noqa: BLE001 - never leave the stream hanging
-            yield _ndjson({"type": "error", "message": f"{type(exc).__name__}: {exc}"})
-        yield _ndjson({"type": "done"})
+        outcome = "incomplete"  # overwritten by the last terminal event
+        with log_context(request_id=request_id, session_id=session_id):
+            try:
+                yield _ndjson({"type": "start", "mode": effective_mode, "model": MODEL_LABEL})
+                if mode == "live" and not live_available:
+                    logger.warning("live_mode_unavailable", reason_code="no_api_key")
+                    yield _ndjson(
+                        {
+                            "type": "notice",
+                            "text": "No ANTHROPIC_API_KEY found — running the deterministic demo instead.",
+                        }
+                    )
+                try:
+                    source = _live_events(message) if use_live else _demo_events(message)
+                    for event in source:
+                        if event.get("type") in ("final", "escalated", "error"):
+                            outcome = event["type"]
+                        yield _ndjson(event)
+                except Exception as exc:  # noqa: BLE001 - never leave the stream hanging
+                    outcome = "error"
+                    logger.exception("resolve_stream_failed", mode=effective_mode)
+                    yield _ndjson({"type": "error", "message": f"{type(exc).__name__}: {exc}"})
+                yield _ndjson({"type": "done"})
+            finally:
+                # One access-log line per resolution, covering the WHOLE stream.
+                # (GeneratorExit lands here too if the client disconnects.)
+                logger.log(
+                    40 if outcome == "error" else 20,  # ERROR / INFO
+                    "http_request",
+                    method=method,
+                    path=path,
+                    http_status=200,
+                    duration_ms=_ms_since(t0),
+                    client_ip=client_ip,
+                    mode=effective_mode,
+                    outcome=outcome,
+                    streamed=True,
+                )
 
     return Response(
-        stream(),
+        stream(),  # X-Request-ID is added by _finish_request_log
         mimetype="application/x-ndjson",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", **rl_headers},
     )
@@ -475,5 +626,7 @@ if __name__ == "__main__":
     # Host/port are configurable via env (default 127.0.0.1:5000).
     host = os.environ.get("HOST", "127.0.0.1")
     port = int(os.environ.get("PORT", "5000"))
+    logger.info("server_started", host=host, port=port, model=MODEL_LABEL,
+                rate_limit_backend=_LIMITER.backend)
     # threaded=True so the NDJSON stream for one request doesn't block others.
     app.run(host=host, port=port, debug=False, threaded=True)

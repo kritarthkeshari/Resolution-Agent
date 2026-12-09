@@ -18,6 +18,31 @@ import type {
 let _id = 0;
 const nextId = () => ++_id;
 
+// One id per browser tab, sent as X-Session-ID so the server's logs can follow a
+// single user across many requests. Kept in sessionStorage (survives reloads,
+// not shared between tabs); falls back to a per-page id if storage is blocked.
+function makeId(): string {
+  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
+    return crypto.randomUUID().replace(/-/g, "");
+  }
+  return Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
+}
+
+let _sessionId: string | null = null;
+function getSessionId(): string {
+  if (_sessionId) return _sessionId;
+  try {
+    _sessionId = sessionStorage.getItem("resolution.session_id");
+    if (!_sessionId) {
+      _sessionId = makeId();
+      sessionStorage.setItem("resolution.session_id", _sessionId);
+    }
+  } catch {
+    _sessionId = _sessionId ?? makeId();
+  }
+  return _sessionId;
+}
+
 const RES_LABEL: Record<Resolution, string> = {
   exchange: "Exchange confirmed",
   refund: "Refund issued",
@@ -238,10 +263,13 @@ export function useResolver() {
     try {
       const res = await fetch("/api/resolve", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-Session-ID": getSessionId(),
+        },
         body: JSON.stringify({ message, mode }),
       });
-      // Non-streaming failures (429 rate limit, 400 bad request) come back as a
+      // Non-streaming failures (429 rate limit, 422 validation) come back as a
       // single JSON object, not NDJSON — surface their message as an error.
       if (!res.ok) {
         let msg = `Request failed (HTTP ${res.status})`;
@@ -251,6 +279,9 @@ export function useResolver() {
         } catch {
           /* keep the generic message */
         }
+        // The request id lets a support engineer find this exact request in the logs.
+        const rid = res.headers.get("X-Request-ID");
+        if (rid) msg += ` (request id: ${rid})`;
         handle({ type: "error", message: msg });
         return;
       }

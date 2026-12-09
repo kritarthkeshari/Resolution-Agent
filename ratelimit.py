@@ -41,12 +41,14 @@ CONFIGURATION (environment)
 
 import math
 import os
-import sys
 import threading
 import time
 from dataclasses import dataclass
 
 from cache import connect_redis
+from log import get_logger
+
+_logger = get_logger("ratelimit")
 
 DEFAULT_LIMIT = int(os.environ.get("RATE_LIMIT_REQUESTS", "10"))
 DEFAULT_WINDOW_S = int(os.environ.get("RATE_LIMIT_WINDOW_S", "60"))
@@ -116,11 +118,8 @@ class RateLimiter:
             try:
                 count = self._count_redis(identity, window_index)
             except Exception as exc:  # noqa: BLE001 - degrade, never fail the request
-                print(
-                    f"[ratelimit] Redis error ({type(exc).__name__}) - counting "
-                    f"in memory for this request.",
-                    file=sys.stderr,
-                )
+                _logger.warning("ratelimit_redis_error", exc_type=type(exc).__name__,
+                                fallback="memory")
         if count is None:
             count = self._count_memory(identity, window_index)
 

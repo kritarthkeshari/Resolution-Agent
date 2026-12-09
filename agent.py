@@ -39,6 +39,7 @@ Reliability:
     (Inbound rate limiting of the HTTP API lives in ratelimit.py / app.py.)
 """
 
+import contextvars
 import json
 import os
 import threading
@@ -50,7 +51,10 @@ import anthropic
 from schemas import TOOL_SCHEMAS
 from dispatcher import dispatch_tool
 from guardrails import validate_tool_args, check_refund_allowed, check_exchange_allowed
+from log import get_logger
 from middleware import prune_payload
+
+logger = get_logger("llm")
 
 # Lock guarding the shared per-session state sets (verified + exchanged order
 # ids), since multiple tool calls in one turn may run on separate threads
@@ -144,12 +148,14 @@ def _run_one_tool(tu, verified_order_ids, exchanged_order_ids):
     # --- Guardrail 1: validate the model-supplied arguments. ---
     ok, err = validate_tool_args(tu.name, tu.input)
     if not ok:
+        _log_guardrail("args_validation", tu, err)
         return err
 
     # --- Guardrail 2: money safety — never refund an unverified order. ---
     if tu.name == "process_refund":
         ok, err = check_refund_allowed(tu.input, verified_order_ids)
         if not ok:
+            _log_guardrail("refund_unverified_order", tu, err)
             return err
 
     # --- Guardrail 3: idempotency — never exchange the same order twice. ---
@@ -158,6 +164,7 @@ def _run_one_tool(tu, verified_order_ids, exchanged_order_ids):
             snapshot = set(exchanged_order_ids)
         ok, err = check_exchange_allowed(tu.input, snapshot)
         if not ok:
+            _log_guardrail("exchange_idempotency", tu, err)
             return err
 
     # --- Execute via the safe dispatcher (whitelist enforced there). ---
@@ -181,6 +188,70 @@ def _run_one_tool(tu, verified_order_ids, exchanged_order_ids):
     return result
 
 
+def _log_guardrail(guardrail, tu, err):
+    """A guardrail stopped a model-requested tool call before it ran."""
+    logger.warning(
+        "guardrail_blocked",
+        guardrail=guardrail,
+        tool=tu.name,
+        args=tu.input,  # redacted by the formatter (free text, e-mails)
+        error=(err or {}).get("error"),
+    )
+
+
+def _classify_llm_error(exc):
+    """Map an SDK exception to a stable, filterable error_kind."""
+    if isinstance(exc, anthropic.APITimeoutError):
+        return "timeout"
+    if isinstance(exc, anthropic.APIConnectionError):
+        return "connection"
+    if isinstance(exc, anthropic.APIStatusError):
+        code = exc.status_code
+        if code == 400 and "credit" in str(exc).lower():
+            return "credit_limit_reached"
+        return {
+            401: "auth",
+            403: "permission",
+            429: "rate_limited",
+            529: "overloaded",
+        }.get(code, "server_error" if code >= 500 else "bad_request")
+    return "unknown"
+
+
+def _usage(response):
+    u = getattr(response, "usage", None)
+    return (getattr(u, "input_tokens", 0) or 0, getattr(u, "output_tokens", 0) or 0)
+
+
+def _logged_create(client, model, turn, request):
+    """One messages.create() call, with an llm_call / llm_call_failed log line."""
+    t0 = time.perf_counter()
+    try:
+        response = client.messages.create(model=model, **request)
+    except anthropic.APIError as exc:
+        logger.error(
+            "llm_call_failed",
+            model=model,
+            turn=turn,
+            duration_ms=round((time.perf_counter() - t0) * 1000, 1),
+            error_kind=_classify_llm_error(exc),
+            error_type=type(exc).__name__,
+            http_status=getattr(exc, "status_code", None),
+        )
+        raise
+    in_tok, out_tok = _usage(response)
+    logger.info(
+        "llm_call",
+        model=model,
+        turn=turn,
+        duration_ms=round((time.perf_counter() - t0) * 1000, 1),
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        stop_reason=response.stop_reason,
+    )
+    return response
+
+
 def _is_fallback_eligible(exc):
     """True when a model error is service-side, so another model might succeed."""
     if isinstance(exc, (anthropic.APITimeoutError, anthropic.APIConnectionError)):
@@ -190,7 +261,7 @@ def _is_fallback_eligible(exc):
     return False
 
 
-def _call_model(client, messages, timeout, notify):
+def _call_model(client, messages, timeout, notify, turn=None):
     """One model turn with graceful fallback.
 
     Tries MODEL first (the SDK already retried it LLM_MAX_RETRIES times with
@@ -207,15 +278,22 @@ def _call_model(client, messages, timeout, notify):
         timeout=timeout,
     )
     try:
-        return client.messages.create(model=MODEL, **request)
+        return _logged_create(client, MODEL, turn, request)
     except anthropic.APIError as exc:
         if not FALLBACK_MODEL or FALLBACK_MODEL == MODEL or not _is_fallback_eligible(exc):
             raise
+        logger.warning(
+            "llm_fallback",
+            turn=turn,
+            from_model=MODEL,
+            to_model=FALLBACK_MODEL,
+            error_kind=_classify_llm_error(exc),
+        )
         notify(
             f"Primary model {MODEL} unavailable ({type(exc).__name__}) — "
             f"retrying this turn on fallback model {FALLBACK_MODEL}."
         )
-        return client.messages.create(model=FALLBACK_MODEL, **request)
+        return _logged_create(client, FALLBACK_MODEL, turn, request)
 
 
 def run_agent(user_message, verbose=True, on_event=None):
@@ -261,6 +339,14 @@ def run_agent(user_message, verbose=True, on_event=None):
         """Halt safely: nothing further runs, and a human takes over."""
         if verbose:
             print("\n[ESCALATION] " + text)
+        logger.warning(
+            "agent_escalated",
+            escalation_reason=reason,
+            turns=turns_used,
+            tool_calls=len(trace),
+            duration_ms=round((time.monotonic() - started) * 1000, 1),
+            **tokens,
+        )
         _emit({"type": "escalated", "max": MAX_ITERATIONS, "reason": reason, "text": text})
         return {
             "final_text": None,
@@ -276,9 +362,20 @@ def run_agent(user_message, verbose=True, on_event=None):
     verified_order_ids = set()
     exchanged_order_ids = set()  # orders with an exchange in flight (idempotency)
     trace = []
-    deadline = time.monotonic() + REQUEST_DEADLINE_S
+    started = time.monotonic()
+    deadline = started + REQUEST_DEADLINE_S
+    turns_used = 0
+    tokens = {"input_tokens": 0, "output_tokens": 0}  # summed over the run (cost)
+
+    logger.info(
+        "agent_run_started",
+        model=MODEL,
+        max_iterations=MAX_ITERATIONS,
+        deadline_s=REQUEST_DEADLINE_S,
+    )
 
     for turn in range(1, MAX_ITERATIONS + 1):
+        turns_used = turn
         # --- Overall deadline: never start a turn we have no time left for. ---
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -296,7 +393,8 @@ def run_agent(user_message, verbose=True, on_event=None):
         # --- Model call: bounded by the per-request timeout AND the time left. ---
         try:
             response = _call_model(
-                client, messages, timeout=min(LLM_TIMEOUT_S, remaining), notify=_notify
+                client, messages, timeout=min(LLM_TIMEOUT_S, remaining), notify=_notify,
+                turn=turn,
             )
         except anthropic.APIError as exc:
             # Graceful fallback: the model is unreachable even after retries and
@@ -308,6 +406,10 @@ def run_agent(user_message, verbose=True, on_event=None):
                 f"session was handed to a human specialist instead of guessing. "
                 f"Actions completed so far are recorded; nothing else was done.",
             )
+
+        in_tok, out_tok = _usage(response)
+        tokens["input_tokens"] += in_tok
+        tokens["output_tokens"] += out_tok
 
         # Record the assistant's raw blocks verbatim (required before results).
         messages.append({"role": "assistant", "content": response.content})
@@ -321,6 +423,14 @@ def run_agent(user_message, verbose=True, on_event=None):
                 print("\n===== FINAL ANSWER =====")
                 print(final_text)
             _emit({"type": "final", "text": final_text})
+            logger.info(
+                "agent_run_completed",
+                turns=turn,
+                tool_calls=len(trace),
+                tools=[c["name"] for c in trace],
+                duration_ms=round((time.monotonic() - started) * 1000, 1),
+                **tokens,
+            )
             return {
                 "final_text": final_text,
                 "tool_calls": trace,
@@ -343,12 +453,17 @@ def run_agent(user_message, verbose=True, on_event=None):
                 _run_one_tool(tool_uses[0], verified_order_ids, exchanged_order_ids)
             ]
         else:
+            # Pool threads don't inherit contextvars, so each task runs in its own
+            # copy of THIS thread's context — tool logs keep the request_id.
+            # (One copy per task: a Context can't be entered by two threads.)
+            contexts = [contextvars.copy_context() for _ in tool_uses]
             with ThreadPoolExecutor(max_workers=len(tool_uses)) as pool:
                 results = list(
                     pool.map(
-                        lambda tu: _run_one_tool(
-                            tu, verified_order_ids, exchanged_order_ids
+                        lambda ctx, tu: ctx.run(
+                            _run_one_tool, tu, verified_order_ids, exchanged_order_ids
                         ),
+                        contexts,
                         tool_uses,
                     )
                 )
@@ -435,4 +550,9 @@ def _interactive_cli():
 
 
 if __name__ == "__main__":
+    # The CLI already prints a human-readable trace, so the JSON logs go only to
+    # the log file here (LOG_FILE, default logs/app.log), not the terminal.
+    from log import configure_logging
+
+    configure_logging(stream=False)
     _interactive_cli()

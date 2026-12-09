@@ -23,3 +23,5 @@ Thumbs.db
 
 node_modules/
 .claude/launch.json
+# Application logs (log.py)
+logs/

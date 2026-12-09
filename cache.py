@@ -44,9 +44,13 @@ the agent runs identically (just without a shared cache) when Redis is down.
 
 import json
 import os
-import sys
+import re
 import threading
 import time
+
+from log import get_logger
+
+_logger = get_logger("cache")
 
 # Agreed maximum cache lifetime for an entry, in seconds.
 DEFAULT_TTL_SECONDS = 120
@@ -231,11 +235,8 @@ def connect_redis(purpose="cache"):
     try:
         import redis  # imported lazily so the package is optional
     except ImportError:
-        print(
-            f"[{purpose}] redis package not installed — using in-memory backend. "
-            f"Install it with `pip install redis` to share state across workers.",
-            file=sys.stderr,
-        )
+        _logger.warning("redis_fallback_memory", purpose=purpose,
+                        cause="redis package not installed")
         return None
 
     try:
@@ -250,15 +251,17 @@ def connect_redis(purpose="cache"):
         )
         client.ping()  # verify reachability up front
     except Exception as exc:  # noqa: BLE001 - any failure -> safe fallback
-        print(
-            f"[{purpose}] Redis unavailable at {url} ({type(exc).__name__}) - "
-            f"using in-memory backend.",
-            file=sys.stderr,
-        )
+        _logger.warning("redis_fallback_memory", purpose=purpose,
+                        redis=_safe_url(url), exc_type=type(exc).__name__)
         return None
 
-    print(f"[{purpose}] using shared Redis at {url}.", file=sys.stderr)
+    _logger.info("redis_connected", purpose=purpose, redis=_safe_url(url))
     return client
+
+
+def _safe_url(url):
+    """Drop any password from a redis:// URL before it is logged."""
+    return re.sub(r"//[^@/]*@", "//***@", url)
 
 
 def get_cache(ttl_seconds=DEFAULT_TTL_SECONDS):

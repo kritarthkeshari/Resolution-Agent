@@ -1,0 +1,154 @@
+# .github/workflows/ci.yml
+#
+# CI/CD pipeline for the Decision-Making Resolution Agent.
+# Author: Kritarth Keshari
+#
+# This workflow runs automatically on GitHub's servers every time code is
+# pushed or a pull request is opened against the main branch. It checks that
+# the Python backend and the React frontend both still install and build
+# cleanly, so broken code is caught before it is merged.
+
+name: CI
+
+# ---------------------------------------------------------------------------
+# WHEN does this run?  (the "trigger")
+# ---------------------------------------------------------------------------
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  # Lets you also trigger the pipeline by hand from the Actions tab.
+  workflow_dispatch:
+
+jobs:
+  # =========================================================================
+  # JOB 1 — Python backend
+  # =========================================================================
+  backend:
+    name: Python backend
+    runs-on: ubuntu-latest
+
+    # Test on more than one Python version to be safe.
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      # 1. Grab a copy of the repo onto the runner.
+      - name: Check out the code
+        uses: actions/checkout@v4
+
+      # 2. Install the requested Python version (with pip caching).
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      # 3. Install the project's dependencies.
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install flake8
+
+      # 4. Lint: fail only on real errors (syntax errors, undefined names).
+      - name: Lint with flake8
+        run: |
+          # Stop the build on genuine errors.
+          flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+          # Everything else is a warning only (won't fail the build).
+          flake8 . --count --exit-zero --max-complexity=10 --max-line-length=120 --statistics
+
+      # 5. Sanity check: make sure every Python file at least compiles.
+      - name: Byte-compile all modules
+        run: python -m compileall -q .
+
+  # =========================================================================
+  # JOB 2 — React / Vite frontend
+  # =========================================================================
+  frontend:
+    name: React frontend
+    runs-on: ubuntu-latest
+
+    # Run this job from inside the frontend/ folder.
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      # Clean, reproducible install from the lock file.
+      - name: Install dependencies
+        run: npm ci
+
+      # Type-check + production build (tsc -b && vite build).
+      - name: Build the frontend
+        run: npm run build
+
+  # =========================================================================
+  # JOB 3 — Live acceptance tests (OPT-IN, disabled by default)
+  # =========================================================================
+  # test_acceptance.py makes REAL Anthropic API calls and needs a running
+  # PostgreSQL database, so it costs money and cannot run without secrets.
+  # It is turned off by default. To enable it:
+  #   1. Add an ANTHROPIC_API_KEY secret in your repo
+  #      (Settings -> Secrets and variables -> Actions).
+  #   2. Change the `if: false` line below to `if: true`.
+  acceptance:
+    name: Live acceptance tests (opt-in)
+    runs-on: ubuntu-latest
+    needs: [backend]
+    if: false   # <-- flip to true once ANTHROPIC_API_KEY secret exists
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: agent
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Initialise the database
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/agent
+        run: python init_db.py
+
+      - name: Run acceptance tests
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/agent
+        run: python test_acceptance.py
