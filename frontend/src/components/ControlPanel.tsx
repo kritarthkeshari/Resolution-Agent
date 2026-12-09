@@ -15,6 +15,8 @@ const EMOJI: Record<string, string> = {
 const LEGEND = [
   { tool: "lookup_order", note: "read order" },
   { tool: "check_inventory", note: "read stock" },
+  { tool: "initiate_exchange", note: "writes exchange" },
+  { tool: "request_return", note: "opens return" },
   { tool: "process_refund", note: "moves money" },
   { tool: "notify_customer", note: "sends email" },
 ];
@@ -22,10 +24,14 @@ const LEGEND = [
 const GUARDRAILS = [
   "Arg validation",
   "Refund money-safety",
+  "Exchange idempotency",
   "Whitelist dispatch",
   "5-turn ceiling",
+  "Timeouts + deadline",
+  "Model fallback",
+  "Rate limiting",
   "Payload pruning",
-  "TTL cache",
+  "Redis TTL cache",
 ];
 
 interface Props {

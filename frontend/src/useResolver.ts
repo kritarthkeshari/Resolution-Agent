@@ -8,6 +8,7 @@
 import { useCallback, useRef, useState } from "react";
 import type {
   AgentEvent,
+  EscalationReason,
   HeroState,
   Resolution,
   RunStatus,
@@ -20,8 +21,19 @@ const nextId = () => ++_id;
 const RES_LABEL: Record<Resolution, string> = {
   exchange: "Exchange confirmed",
   refund: "Refund issued",
+  return: "Return opened",
   not_found: "Order not found",
   escalated: "Escalated",
+};
+
+// Fallback copy for escalations from servers that don't send their own text.
+const ESCALATION_TEXT: Record<EscalationReason, (max: number) => string> = {
+  max_iterations: (max) =>
+    `The agent reached its ${max}-turn safety ceiling without resolving the request, so the session was halted and flagged for a human specialist.`,
+  deadline: () =>
+    "The resolution ran out of its time budget, so the session was halted and flagged for a human specialist.",
+  llm_unavailable: () =>
+    "The AI service could not be reached, so the session was handed to a human specialist instead of guessing.",
 };
 
 export interface ResolverState {
@@ -100,7 +112,17 @@ export function useResolver() {
         stats.push(
           { label: "Customer", value: str(lk.customer_name) },
           { label: "Item", value: str(lk.item_name) },
-          { label: "Order", value: str(lk.order_id) },
+          { label: "Reference", value: str(details?.exchange_reference) },
+          {
+            label: "Email sent",
+            value: str(nt.delivered_to ?? lk.customer_email),
+          },
+        );
+      } else if (resolution === "return") {
+        stats.push(
+          { label: "Customer", value: str(lk.customer_name) },
+          { label: "Item", value: str(lk.item_name) },
+          { label: "Return ref", value: str(details?.return_reference) },
           {
             label: "Email sent",
             value: str(nt.delivered_to ?? lk.customer_email),
@@ -190,7 +212,7 @@ export function useResolver() {
             statusText: "Escalated",
             hero: {
               resolution: "escalated",
-              text: `The agent reached its ${ev.max}-turn safety ceiling without resolving the request, so the session was halted and flagged for a human specialist.`,
+              text: ev.text ?? ESCALATION_TEXT[ev.reason ?? "max_iterations"](ev.max),
               stats: [],
             },
           }));
@@ -219,6 +241,19 @@ export function useResolver() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ message, mode }),
       });
+      // Non-streaming failures (429 rate limit, 400 bad request) come back as a
+      // single JSON object, not NDJSON — surface their message as an error.
+      if (!res.ok) {
+        let msg = `Request failed (HTTP ${res.status})`;
+        try {
+          const body = (await res.json()) as { message?: string; error?: string };
+          msg = body.message ?? body.error ?? msg;
+        } catch {
+          /* keep the generic message */
+        }
+        handle({ type: "error", message: msg });
+        return;
+      }
       if (!res.body) throw new Error("no response stream");
       const reader = res.body.getReader();
       const decoder = new TextDecoder();

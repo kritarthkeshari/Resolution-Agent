@@ -37,6 +37,8 @@ export const CheckCircle = ({ size = 54 }: IconProps) =>
     <path d="M12 2a10 10 0 100 20 10 10 0 000-20z" stroke="currentColor" strokeWidth={1.4} opacity={0.25} />
     <path d="M8 12.5l2.5 2.5L16 9.5" {...stroke} strokeWidth={1.8} />
   </>);
+export const ReturnIcon = ({ size = 24 }: IconProps) =>
+  svg(size, <path d="M9 14L4 9l5-5M4 9h10.5a5.5 5.5 0 010 11H11" {...stroke} strokeWidth={2} />);
 export const ArrowIcon = ({ size = 18 }: IconProps) =>
   svg(size, <path d="M5 12h14M13 6l6 6-6 6" {...stroke} strokeWidth={2} />);
 
@@ -46,6 +48,8 @@ export const TOOL_META: Record<
 > = {
   lookup_order: { color: "#38bdf8", sub: "read order", Icon: SearchIcon },
   check_inventory: { color: "#fbbf24", sub: "read stock", Icon: BoxIcon },
+  initiate_exchange: { color: "#a78bfa", sub: "writes exchange", Icon: SwapIcon },
+  request_return: { color: "#22d3ee", sub: "opens return", Icon: ReturnIcon },
   process_refund: { color: "#fb7185", sub: "moves money", Icon: MoneyIcon },
   notify_customer: { color: "#34d399", sub: "sends email", Icon: MailIcon },
 };
@@ -56,6 +60,7 @@ export const HERO_META: Record<
 > = {
   exchange: { badge: "Resolved · Exchange", title: "Exchange confirmed", Icon: SwapIcon },
   refund: { badge: "Resolved · Refund", title: "Full refund issued", Icon: MoneyIcon },
+  return: { badge: "Resolved · Return", title: "Return opened", Icon: ReturnIcon },
   not_found: { badge: "No action taken", title: "Order not found", Icon: AlertIcon },
   escalated: { badge: "Halted", title: "Escalated to a human", Icon: HaltIcon },
 };

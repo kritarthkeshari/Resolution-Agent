@@ -27,10 +27,22 @@ Guardrails (Phase 5):
     before any tool runs.
   * Money safety: a refund can never fire on an unverified / hallucinated
     order id — the order must have been successfully looked up first.
+
+Reliability:
+  * Timeouts: each model request is bounded (LLM_TIMEOUT_S) and the whole
+    resolution has a wall-clock budget (REQUEST_DEADLINE_S); DB calls are
+    bounded in db.py.
+  * Outbound rate limits: the SDK retries 429/529/5xx with exponential
+    backoff + jitter (LLM_MAX_RETRIES), honoring Retry-After.
+  * Graceful fallback: a still-failing turn is retried once on FALLBACK_MODEL;
+    if that fails too, the session escalates to a human instead of crashing.
+    (Inbound rate limiting of the HTTP API lives in ratelimit.py / app.py.)
 """
 
 import json
+import os
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import anthropic
@@ -47,12 +59,34 @@ _STATE_LOCK = threading.Lock()
 
 # Current Claude model id (Claude 5 family). Haiku is the fastest, cheapest
 # option; swap for "claude-sonnet-5-5" (stronger) or another id if you prefer.
-MODEL = "claude-haiku-5-5"
+MODEL = os.environ.get("AGENT_MODEL", "claude-haiku-5-5")
 MAX_TOKENS = 1024
+
+# GRACEFUL FALLBACK — if the primary model is overloaded, rate-limited, timing
+# out or unreachable (after the SDK's own retries), the turn is retried ONCE on
+# this alternate model before giving up. Set it equal to MODEL (or empty) to
+# disable the model fallback.
+FALLBACK_MODEL = os.environ.get("AGENT_FALLBACK_MODEL", "claude-sonnet-5-5")
 
 # Strict execution ceiling. If the agent has not produced a final answer after
 # this many model invocations, it halts and escalates to a human.
-MAX_ITERATIONS = 5
+MAX_ITERATIONS = int(os.environ.get("AGENT_MAX_ITERATIONS", "5"))
+
+# TIMEOUTS — three nested bounds, smallest first:
+#   LLM_TIMEOUT_S        one model HTTP request (per attempt)
+#   LLM_MAX_RETRIES      SDK retries per request on 408/409/429/5xx/529 and
+#                        connection errors, with exponential backoff + jitter
+#                        and honoring Retry-After (this is the OUTBOUND rate-limit
+#                        handling: a 429 from the API is absorbed here)
+#   REQUEST_DEADLINE_S   the whole resolution, all turns and tools included
+LLM_TIMEOUT_S = float(os.environ.get("AGENT_LLM_TIMEOUT_S", "30"))
+LLM_MAX_RETRIES = int(os.environ.get("AGENT_LLM_MAX_RETRIES", "3"))
+REQUEST_DEADLINE_S = float(os.environ.get("AGENT_REQUEST_DEADLINE_S", "90"))
+
+# Errors worth retrying on the fallback model: the service-side ones. A 400
+# (bad request) or 401 (bad key) would fail identically on any model, so those
+# are NOT fallback-eligible and escalate straight away.
+_FALLBACK_STATUS = {429, 500, 502, 503, 504, 529}
 
 # OPTIMIZATION — PROMPT COMPACTION:
 # The system prompt is re-sent on every model invocation, so it is trimmed to
@@ -147,6 +181,43 @@ def _run_one_tool(tu, verified_order_ids, exchanged_order_ids):
     return result
 
 
+def _is_fallback_eligible(exc):
+    """True when a model error is service-side, so another model might succeed."""
+    if isinstance(exc, (anthropic.APITimeoutError, anthropic.APIConnectionError)):
+        return True
+    if isinstance(exc, anthropic.APIStatusError):
+        return exc.status_code in _FALLBACK_STATUS
+    return False
+
+
+def _call_model(client, messages, timeout, notify):
+    """One model turn with graceful fallback.
+
+    Tries MODEL first (the SDK already retried it LLM_MAX_RETRIES times with
+    backoff). If that still fails with a service-side error, retries the turn
+    once on FALLBACK_MODEL and reports the switch through `notify`. Any other
+    error — or a failure of the fallback too — is re-raised for the caller to
+    escalate.
+    """
+    request = dict(
+        max_tokens=MAX_TOKENS,
+        system=SYSTEM_PROMPT,
+        tools=TOOL_SCHEMAS,
+        messages=messages,
+        timeout=timeout,
+    )
+    try:
+        return client.messages.create(model=MODEL, **request)
+    except anthropic.APIError as exc:
+        if not FALLBACK_MODEL or FALLBACK_MODEL == MODEL or not _is_fallback_eligible(exc):
+            raise
+        notify(
+            f"Primary model {MODEL} unavailable ({type(exc).__name__}) — "
+            f"retrying this turn on fallback model {FALLBACK_MODEL}."
+        )
+        return client.messages.create(model=FALLBACK_MODEL, **request)
+
+
 def run_agent(user_message, verbose=True, on_event=None):
     """
     Run the hardened ReAct loop for a single customer request.
@@ -155,7 +226,11 @@ def run_agent(user_message, verbose=True, on_event=None):
       {
         "final_text": str | None,   # the model's closing summary (None if escalated)
         "tool_calls": [ {name, input, result}, ... ],  # trace of everything run
-        "escalated": bool,          # True if the iteration ceiling was hit
+        "escalated": bool,          # True if the session was handed to a human
+        "escalation_reason": str | None,
+            # "max_iterations"  — the iteration ceiling was hit
+            # "deadline"        — REQUEST_DEADLINE_S ran out
+            # "llm_unavailable" — the model (and its fallback) could not answer
       }
 
     on_event : callable | None
@@ -163,8 +238,9 @@ def run_agent(user_message, verbose=True, on_event=None):
         the agent's reasoning live. It receives one dict per event:
           {"type": "turn",      "n": int, "max": int}
           {"type": "tool",      "name", "input", "result", "is_error"}
+          {"type": "notice",    "text": str}   # e.g. switched to fallback model
           {"type": "final",     "text": str}
-          {"type": "escalated", "max": int}
+          {"type": "escalated", "max": int, "reason": str, "text": str}
         The callback is purely observational; it never affects the loop and any
         exception it raises is swallowed, so instrumentation can never break a
         resolution.
@@ -176,25 +252,62 @@ def run_agent(user_message, verbose=True, on_event=None):
             except Exception:  # noqa: BLE001 - instrumentation must never break the loop
                 pass
 
-    client = anthropic.Anthropic()
+    def _notify(text):
+        if verbose:
+            print(f"  [notice] {text}")
+        _emit({"type": "notice", "text": text})
+
+    def _escalate(reason, text):
+        """Halt safely: nothing further runs, and a human takes over."""
+        if verbose:
+            print("\n[ESCALATION] " + text)
+        _emit({"type": "escalated", "max": MAX_ITERATIONS, "reason": reason, "text": text})
+        return {
+            "final_text": None,
+            "tool_calls": trace,
+            "escalated": True,
+            "escalation_reason": reason,
+        }
+
+    # Per-request timeout + SDK-managed retries with exponential backoff.
+    client = anthropic.Anthropic(timeout=LLM_TIMEOUT_S, max_retries=LLM_MAX_RETRIES)
 
     messages = [{"role": "user", "content": user_message}]
     verified_order_ids = set()
     exchanged_order_ids = set()  # orders with an exchange in flight (idempotency)
     trace = []
+    deadline = time.monotonic() + REQUEST_DEADLINE_S
 
     for turn in range(1, MAX_ITERATIONS + 1):
+        # --- Overall deadline: never start a turn we have no time left for. ---
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return _escalate(
+                "deadline",
+                f"The resolution exceeded its {REQUEST_DEADLINE_S:.0f}s time budget, "
+                f"so the session was halted and flagged for a human specialist. "
+                f"No further actions were taken.",
+            )
+
         if verbose:
             print(f"\n----- model invocation #{turn}/{MAX_ITERATIONS} -----")
         _emit({"type": "turn", "n": turn, "max": MAX_ITERATIONS})
 
-        response = client.messages.create(
-            model=MODEL,
-            max_tokens=MAX_TOKENS,
-            system=SYSTEM_PROMPT,
-            tools=TOOL_SCHEMAS,
-            messages=messages,
-        )
+        # --- Model call: bounded by the per-request timeout AND the time left. ---
+        try:
+            response = _call_model(
+                client, messages, timeout=min(LLM_TIMEOUT_S, remaining), notify=_notify
+            )
+        except anthropic.APIError as exc:
+            # Graceful fallback: the model is unreachable even after retries and
+            # the fallback model. Fail SAFE — hand off to a human rather than
+            # guess; any tool results already executed are kept in the trace.
+            return _escalate(
+                "llm_unavailable",
+                f"The AI service could not be reached ({type(exc).__name__}), so the "
+                f"session was handed to a human specialist instead of guessing. "
+                f"Actions completed so far are recorded; nothing else was done.",
+            )
 
         # Record the assistant's raw blocks verbatim (required before results).
         messages.append({"role": "assistant", "content": response.content})
@@ -212,6 +325,7 @@ def run_agent(user_message, verbose=True, on_event=None):
                 "final_text": final_text,
                 "tool_calls": trace,
                 "escalated": False,
+                "escalation_reason": None,
             }
 
         # --- Execution and state feedback. ---
@@ -282,19 +396,12 @@ def run_agent(user_message, verbose=True, on_event=None):
         messages.append({"role": "user", "content": tool_results})
 
     # --- Execution ceiling reached: halt and flag for human escalation. ---
-    escalation = (
-        f"[ESCALATION] The agent reached the maximum of {MAX_ITERATIONS} "
-        f"iterations without resolving the request. The session has been "
-        f"halted and flagged for review by a human specialist."
+    return _escalate(
+        "max_iterations",
+        f"The agent reached its {MAX_ITERATIONS}-turn safety ceiling without "
+        f"resolving the request, so the session was halted and flagged for a "
+        f"human specialist.",
     )
-    if verbose:
-        print("\n" + escalation)
-    _emit({"type": "escalated", "max": MAX_ITERATIONS})
-    return {
-        "final_text": None,
-        "tool_calls": trace,
-        "escalated": True,
-    }
 
 
 def _interactive_cli():

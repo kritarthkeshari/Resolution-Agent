@@ -137,6 +137,7 @@ body {
 .out-exchange { color: var(--emerald); background: rgba(52,211,153,0.12); border: 1px solid rgba(52,211,153,0.3); }
 .out-refund { color: var(--rose); background: rgba(251,113,133,0.12); border: 1px solid rgba(251,113,133,0.3); }
 .out-not_found { color: var(--amber); background: rgba(251,191,36,0.12); border: 1px solid rgba(251,191,36,0.3); }
+.out-return { color: var(--cyan); background: rgba(34,211,238,0.12); border: 1px solid rgba(34,211,238,0.3); }
 
 .legend { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
 .legend li { display: flex; align-items: center; gap: 10px; font-family: var(--font-mono); font-size: 12.5px; }
@@ -144,6 +145,8 @@ body {
 .legend .legend-note { margin-left: auto; font-family: var(--font-sans); font-size: 11px; color: var(--faint); }
 .legend li[data-tool="lookup_order"] .swatch { background: var(--sky); box-shadow: 0 0 8px rgba(56,189,248,.7); }
 .legend li[data-tool="check_inventory"] .swatch { background: var(--amber); box-shadow: 0 0 8px rgba(251,191,36,.7); }
+.legend li[data-tool="initiate_exchange"] .swatch { background: var(--violet); box-shadow: 0 0 8px rgba(167,139,250,.7); }
+.legend li[data-tool="request_return"] .swatch { background: var(--cyan); box-shadow: 0 0 8px rgba(34,211,238,.7); }
 .legend li[data-tool="process_refund"] .swatch { background: var(--rose); box-shadow: 0 0 8px rgba(251,113,133,.7); }
 .legend li[data-tool="notify_customer"] .swatch { background: var(--emerald); box-shadow: 0 0 8px rgba(52,211,153,.7); }
 
@@ -241,6 +244,9 @@ body {
 .hero.refund::before { background: radial-gradient(90% 100% at 0% 0%, var(--rose), transparent 60%); }
 .hero.not_found { box-shadow: 0 0 0 1px rgba(251,191,36,0.25), 0 24px 60px -30px rgba(251,191,36,0.5); }
 .hero.not_found::before { background: radial-gradient(90% 100% at 0% 0%, var(--amber), transparent 60%); }
+.hero.return { box-shadow: 0 0 0 1px rgba(34,211,238,0.25), 0 24px 60px -30px rgba(34,211,238,0.5); }
+.hero.return::before { background: radial-gradient(90% 100% at 0% 0%, var(--cyan), transparent 60%); }
+.hero.return .hero-ico { background: linear-gradient(140deg, #a5f3fc, #06b6d4); }
 .hero.escalated { box-shadow: 0 0 0 1px rgba(167,139,250,0.25), 0 24px 60px -30px rgba(167,139,250,0.5); }
 .hero.escalated::before { background: radial-gradient(90% 100% at 0% 0%, var(--violet), transparent 60%); }
 

@@ -42,6 +42,7 @@ import tools
 from dispatcher import dispatch_tool, cache_stats, clear_cache
 from guardrails import validate_tool_args, check_refund_allowed, check_exchange_allowed
 from middleware import prune_payload
+from ratelimit import RateLimiter
 
 # Serve the built React app (frontend/dist) when it exists. In development the
 # Vite dev server (npm run dev, port 5173) serves the UI and proxies /api here,
@@ -49,9 +50,14 @@ from middleware import prune_payload
 _DIST = os.path.join(os.path.dirname(__file__), "frontend", "dist")
 app = Flask(__name__, static_folder=_DIST, static_url_path="")
 
-# The agent's canonical model id, surfaced in the UI header.
-MODEL_LABEL = "claude-haiku-5-5"
-MAX_ITERATIONS = 5
+# The agent's canonical model id, surfaced in the UI header. Read from the same
+# env vars as agent.py so the UI and the loop always agree.
+MODEL_LABEL = os.environ.get("AGENT_MODEL", "claude-haiku-5-5")
+MAX_ITERATIONS = int(os.environ.get("AGENT_MAX_ITERATIONS", "5"))
+
+# Inbound rate limiter for POST /api/resolve (Redis-backed, in-memory fallback).
+# Configured by RATE_LIMIT_REQUESTS / RATE_LIMIT_WINDOW_S — see ratelimit.py.
+_LIMITER = RateLimiter()
 
 _ORDER_RE = re.compile(r"ORD-\d+", re.IGNORECASE)
 
@@ -396,14 +402,46 @@ def meta():
     }
 
 
+def _client_identity():
+    """Who a request counts against for rate limiting.
+
+    The socket peer address. If this app is ever deployed behind a reverse
+    proxy, every request would appear to come from the proxy — then derive the
+    identity from a trusted X-Forwarded-For hop (or an API key / user id)
+    instead, never from a header the client can set freely.
+    """
+    return request.remote_addr or "unknown"
+
+
 @app.post("/api/resolve")
 def resolve():
+    # --- Inbound rate limit: checked before any agent or DB work happens. ---
+    decision = _LIMITER.check(_client_identity())
+    rl_headers = {
+        "X-RateLimit-Limit": str(decision.limit),
+        "X-RateLimit-Remaining": str(decision.remaining),
+    }
+    if not decision.allowed:
+        return (
+            {
+                "error": "rate_limited",
+                "message": (
+                    f"Too many resolution requests. The limit is {decision.limit} "
+                    f"per {_LIMITER.window_s}s - please try again in "
+                    f"{decision.retry_after}s."
+                ),
+                "retry_after": decision.retry_after,
+            },
+            429,
+            {**rl_headers, "Retry-After": str(decision.retry_after)},
+        )
+
     payload = request.get_json(silent=True) or {}
     message = (payload.get("message") or "").strip()
     mode = payload.get("mode") or "demo"
 
     if not message:
-        return {"error": "empty_message"}, 400
+        return {"error": "empty_message"}, 400, rl_headers
 
     live_available = bool(os.environ.get("ANTHROPIC_API_KEY"))
     use_live = mode == "live" and live_available
@@ -429,7 +467,7 @@ def resolve():
     return Response(
         stream(),
         mimetype="application/x-ndjson",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", **rl_headers},
     )
 
 

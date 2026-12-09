@@ -44,6 +44,7 @@ the agent runs identically (just without a shared cache) when Redis is down.
 
 import json
 import os
+import sys
 import threading
 import time
 
@@ -215,33 +216,32 @@ class RedisCache:
         }
 
 
-def get_cache(ttl_seconds=DEFAULT_TTL_SECONDS):
-    """Return the best available cache backend for this process.
+def connect_redis(purpose="cache"):
+    """Return a connected redis client for REDIS_URL, or None if unavailable.
 
-    Picks RedisCache when REDIS_URL names a reachable Redis server (and the
-    redis package is importable); otherwise returns the in-memory TTLCache. Any
-    problem connecting — package missing, server down, bad URL — is swallowed and
-    turned into the in-memory fallback with a one-line notice on stderr, because
-    the cache is an optimization and must never stop the agent from running.
+    Shared by the cache (below) and the rate limiter (ratelimit.py). Any problem
+    — REDIS_URL disabled, package missing, server down, bad URL — returns None
+    with a one-line notice on stderr, so each caller can fall back to its
+    in-memory backend. Redis is an optimization, never a hard dependency.
     """
     url = (REDIS_URL or "").strip()
     if url.lower() in ("", "disabled", "none", "off"):
-        return TTLCache(ttl_seconds)
+        return None
 
     try:
         import redis  # imported lazily so the package is optional
     except ImportError:
         print(
-            "[cache] redis package not installed — using in-memory cache. "
-            "Install it with `pip install redis` to share the cache.",
-            file=__import__("sys").stderr,
+            f"[{purpose}] redis package not installed — using in-memory backend. "
+            f"Install it with `pip install redis` to share state across workers.",
+            file=sys.stderr,
         )
-        return TTLCache(ttl_seconds)
+        return None
 
     try:
         # decode_responses=True so GET returns str (we json.loads it ourselves).
         # Short timeouts so a missing server fails fast into the fallback rather
-        # than hanging the first tool call.
+        # than hanging the first request.
         client = redis.Redis.from_url(
             url,
             decode_responses=True,
@@ -251,14 +251,26 @@ def get_cache(ttl_seconds=DEFAULT_TTL_SECONDS):
         client.ping()  # verify reachability up front
     except Exception as exc:  # noqa: BLE001 - any failure -> safe fallback
         print(
-            f"[cache] Redis unavailable at {url} ({type(exc).__name__}) — "
-            f"using in-memory cache.",
-            file=__import__("sys").stderr,
+            f"[{purpose}] Redis unavailable at {url} ({type(exc).__name__}) - "
+            f"using in-memory backend.",
+            file=sys.stderr,
         )
-        return TTLCache(ttl_seconds)
+        return None
 
-    print(f"[cache] using shared Redis cache at {url} (ttl {ttl_seconds}s).",
-          file=__import__("sys").stderr)
+    print(f"[{purpose}] using shared Redis at {url}.", file=sys.stderr)
+    return client
+
+
+def get_cache(ttl_seconds=DEFAULT_TTL_SECONDS):
+    """Return the best available cache backend for this process.
+
+    RedisCache when connect_redis() succeeds, otherwise the in-memory TTLCache.
+    The cache must never stop the agent from running, so every Redis problem
+    degrades to the in-memory backend.
+    """
+    client = connect_redis("cache")
+    if client is None:
+        return TTLCache(ttl_seconds)
     return RedisCache(client, ttl_seconds)
 
 

@@ -38,6 +38,7 @@ export default function ToolCard({ name, input, result, isError, cached }: Props
               <>
                 <span className="flag ok">✓ validated</span>
                 {name === "process_refund" && <span className="flag ok">✓ money-safe</span>}
+                {name === "initiate_exchange" && <span className="flag ok">✓ idempotent</span>}
                 {cached && <span className="flag cache">⚡ cache hit</span>}
               </>
             )}

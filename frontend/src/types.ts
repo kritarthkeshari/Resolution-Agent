@@ -4,16 +4,21 @@
 export type ToolName =
   | "lookup_order"
   | "check_inventory"
+  | "initiate_exchange"
+  | "request_return"
   | "process_refund"
   | "notify_customer";
 
-export type Resolution = "exchange" | "refund" | "not_found" | "escalated";
+export type Resolution = "exchange" | "refund" | "return" | "not_found" | "escalated";
+
+// Why a session was handed to a human (see agent.py run_agent).
+export type EscalationReason = "max_iterations" | "deadline" | "llm_unavailable";
 
 export interface SeededOrder {
   id: string;
   customer: string;
   item: string;
-  outcome: "exchange" | "refund" | "not_found";
+  outcome: "exchange" | "refund" | "return" | "not_found";
   hint: string;
   text: string;
 }
@@ -44,7 +49,7 @@ export type AgentEvent =
       text: string;
       details?: Record<string, unknown>;
     }
-  | { type: "escalated"; max: number }
+  | { type: "escalated"; max: number; reason?: EscalationReason; text?: string }
   | { type: "error"; message: string }
   | { type: "done" };
 
