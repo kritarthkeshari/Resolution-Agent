@@ -1,6 +1,6 @@
 # Development / CI-only dependencies for the Decision-Making Resolution Agent.
 # These are NOT needed to run the app, only to test and lint it.
-# Install with:  python -m pip install -r requirements-dev.txt
+# Install with:  python -m pip install -r backend/requirements-dev.txt
 #
 # (The runtime dependencies live in requirements.txt.)
 

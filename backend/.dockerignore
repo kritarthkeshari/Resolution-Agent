@@ -1,0 +1,31 @@
+# backend/.dockerignore — keep the build context small and secrets out of the image.
+# Author: Kritarth Keshari
+
+# Secrets — never bake API keys into an image
+.env
+*.env
+
+# Editor
+.vscode
+.idea
+
+# Python artefacts
+__pycache__
+*.py[cod]
+.pytest_cache
+.venv
+venv
+env
+
+# Runtime output
+logs
+
+# Tests are run in CI, not shipped in the image
+tests
+test_*.py
+pytest.ini
+requirements-dev.txt
+
+# Docker files themselves
+Dockerfile
+.dockerignore

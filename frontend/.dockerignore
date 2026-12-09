@@ -1,0 +1,9 @@
+# frontend/.dockerignore — the image runs its own `npm ci` and build.
+# Author: Kritarth Keshari
+node_modules
+dist
+*.tsbuildinfo
+.env
+*.env
+Dockerfile
+.dockerignore

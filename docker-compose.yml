@@ -1,31 +1,53 @@
-# docker-compose.yml — local PostgreSQL + Redis for the Resolution Agent.
+# docker-compose.yml — the full Resolution Agent stack.
 # Author: Kritarth Keshari
 #
-# Why Docker: it gives you a real Postgres server and a real Redis cache without
-# installing anything system-wide. One command brings them up, one tears them
-# down, and the Postgres data lives in a named volume so it survives restarts.
+# Services:
+#   frontend  nginx: serves the React console, proxies /api -> backend (PUBLIC)
+#   backend   Flask API under gunicorn (internal only — reached via frontend)
+#   migrate   one-shot job: applies db/schema.sql + db/seed.sql, then exits
+#   db        PostgreSQL 16 (data in the `pgdata` volume, survives restarts)
+#   redis     Redis 7 as a pure in-memory cache + shared rate-limit counters
 #
-#   docker compose up -d      # start Postgres + Redis in the background
-#   docker compose down       # stop them (keeps the data volume)
-#   docker compose down -v     # stop them AND wipe the data volume
+# Start order is enforced with healthchecks:
+#   db/redis healthy -> migrate succeeds -> backend healthy -> frontend
 #
-# The connection strings these settings produce are:
-#   postgresql://postgres:postgres@127.0.0.1:5432/resolution   (db.py DATABASE_URL)
-#   redis://127.0.0.1:6379/0                                   (cache.py REDIS_URL)
-# which are exactly the defaults in db.py / cache.py, so no env var is needed
-# locally. Redis is a CACHE only: if it is not running the app transparently
-# falls back to the in-memory TTL cache, so Postgres is the only hard dependency.
+#   docker compose up -d --build   # build both images and start everything
+#   docker compose ps              # see health status
+#   docker compose logs -f backend # follow the API's JSON logs
+#   docker compose down            # stop (keeps the data volume)
+#   docker compose down -v         # stop AND wipe the database volume
+#
+# Then open http://localhost:8080
+#
+# Configuration comes from the environment or a `.env` file next to this file
+# (never committed). Useful variables:
+#   ANTHROPIC_API_KEY   enables "live" mode (demo mode works without it)
+#   APP_PORT            host port for the frontend (default 8080)
+#   BACKEND_IMAGE       backend image  (default resolution-backend:local)
+#   FRONTEND_IMAGE      frontend image (default resolution-frontend:local)
+#                       On a server these point at the registry images, e.g.
+#                       ghcr.io/kritarthkeshari/resolution-backend:latest
+#
+# Local development without containerizing the app still works: run only the
+# backing services with `docker compose up -d db redis`, then
+# `cd backend && python app.py` and `cd frontend && npm run dev` — db/redis ports are published to 127.0.0.1,
+# matching the defaults in db.py / cache.py.
+
+x-backend-env: &backend-env
+  DATABASE_URL: postgresql://postgres:postgres@db:5432/resolution
+  REDIS_URL: redis://redis:6379/0
 
 services:
   db:
     image: postgres:16
     container_name: resolution-db
+    restart: unless-stopped
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: resolution
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -37,17 +59,67 @@ services:
   redis:
     image: redis:7
     container_name: resolution-cache
+    restart: unless-stopped
     # --save "" --appendonly no: run as a pure in-memory cache with no disk
     # persistence. A cache is disposable by design — losing it on restart just
     # means the next read repopulates it — so there is no volume to manage.
     command: ["redis-server", "--save", "", "--appendonly", "no"]
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 3s
       timeout: 3s
       retries: 20
+
+  migrate:
+    image: ${BACKEND_IMAGE:-resolution-backend:local}
+    build: ./backend
+    container_name: resolution-migrate
+    command: ["python", "init_db.py"]
+    environment:
+      <<: *backend-env
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  backend:
+    image: ${BACKEND_IMAGE:-resolution-backend:local}
+    build: ./backend
+    container_name: resolution-backend
+    restart: unless-stopped
+    environment:
+      <<: *backend-env
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      AGENT_MODEL: ${AGENT_MODEL:-claude-haiku-5-5}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      # Exactly one proxy (the frontend's nginx) sits in front of the API.
+      TRUSTED_PROXY_HOPS: "1"
+    # No `ports:` on purpose — the API is only reachable through the frontend,
+    # which is also what makes trusting X-Forwarded-For above safe.
+    expose:
+      - "5000"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  frontend:
+    image: ${FRONTEND_IMAGE:-resolution-frontend:local}
+    build: ./frontend
+    container_name: resolution-frontend
+    restart: unless-stopped
+    environment:
+      BACKEND_URL: http://backend:5000
+    ports:
+      - "${APP_PORT:-8080}:8080"
+    depends_on:
+      backend:
+        condition: service_healthy
 
 volumes:
   pgdata:

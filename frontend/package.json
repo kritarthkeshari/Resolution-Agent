@@ -6,8 +6,8 @@
   "description": "Premium React front end for the Decision-Making Resolution Agent",
   "author": "Kritarth Keshari",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc -b && vite build",
+    "dev": "node init && vite",
+    "build": "node init && tsc -b && vite build",
     "preview": "vite preview"
   },
   "dependencies": {

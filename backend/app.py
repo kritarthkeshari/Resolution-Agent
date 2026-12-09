@@ -25,8 +25,8 @@ TWO MODES (chosen per request, reported to the UI)
   lets Claude decide every step. Requires ANTHROPIC_API_KEY. The loop's
   on_event hook is piped straight to the browser.
 
-Run:
-    python app.py          # then open http://127.0.0.1:5000
+Run (from the backend/ folder):
+    cd backend && python app.py      # then open http://127.0.0.1:5000
 """
 
 import contextvars
@@ -59,8 +59,24 @@ logger = get_logger("api")
 # Serve the built React app (frontend/dist) when it exists. In development the
 # Vite dev server (npm run dev, port 5173) serves the UI and proxies /api here,
 # so this static folder is only used after `npm run build`.
-_DIST = os.path.join(os.path.dirname(__file__), "frontend", "dist")
+# The backend lives in backend/ next to frontend/, so the build output is one
+# level up. FRONTEND_DIST overrides it (in Docker the UI is a separate nginx
+# image, so the folder simply doesn't exist and "/" shows the API notice).
+_DIST = os.environ.get("FRONTEND_DIST") or os.path.abspath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "frontend", "dist")
+)
 app = Flask(__name__, static_folder=_DIST, static_url_path="")
+
+# Behind a reverse proxy (the nginx frontend container) every request arrives
+# from the proxy's IP, which would put ALL users in one rate-limit bucket.
+# TRUSTED_PROXY_HOPS=N trusts the last N X-Forwarded-For entries — the ones our
+# own proxies appended — so request.remote_addr is the real client again.
+# Leave it at 0 (default) whenever clients can reach Flask directly, otherwise
+# they could spoof the header to dodge the rate limit.
+_PROXY_HOPS = int(os.environ.get("TRUSTED_PROXY_HOPS", "0"))
+if _PROXY_HOPS > 0:
+    from werkzeug.middleware.proxy_fix import ProxyFix
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=_PROXY_HOPS, x_proto=_PROXY_HOPS)
 
 # The agent's canonical model id, surfaced in the UI header. Read from the same
 # env vars as agent.py so the UI and the loop always agree.

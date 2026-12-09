@@ -12,11 +12,9 @@ venv/
 env/
 
 # Environment / secrets — never commit your API key
-.env
 *.env
 
 # Editor / OS
-.vscode/
 .idea/
 .DS_Store
 Thumbs.db
@@ -25,3 +23,4 @@ node_modules/
 .claude/launch.json
 # Application logs (log.py)
 logs/
+config.bat
